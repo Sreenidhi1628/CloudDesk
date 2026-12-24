@@ -14,9 +14,11 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 from services.chunker_service import chunk_units
 from services.parser_service import extract_document
+from services.rag_service import answer_question
 from services.vector_service import vector_store
 
 # ---------------------------------------------------------------------------
@@ -253,6 +255,39 @@ def get_document_chunks(document_id: str) -> list[dict]:
             detail="Document not found.",
         )
     return vector_store.get_document_chunks(document_id)
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    document_ids: Optional[list[str]] = None
+    top_k: int = Field(default=5, ge=1, le=12)
+
+
+@app.post("/api/v1/chat", tags=["Chat"])
+def chat_with_documents(payload: ChatRequest) -> dict:
+    """Answer a question strictly from retrieved ChromaDB document chunks."""
+    try:
+        result = answer_question(
+            question=payload.question,
+            store=vector_store,
+            document_ids=payload.document_ids,
+            top_k=payload.top_k,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Chat failed: {exc}",
+        ) from exc
+
+    return {
+        "question": payload.question,
+        **result,
+    }
 
 
 @app.delete(

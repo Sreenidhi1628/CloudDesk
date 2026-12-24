@@ -23,6 +23,11 @@ DEFAULT_CHROMA_DIR = Path(__file__).resolve().parent.parent / "chroma_data"
 EMBEDDING_DIM = 384
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "do", "for", "from",
+    "has", "have", "how", "in", "is", "it", "of", "on", "or", "that", "the",
+    "this", "to", "was", "what", "when", "where", "which", "who", "will", "with",
+}
 
 
 class LocalTextEmbeddingFunction(EmbeddingFunction[Documents]):
@@ -44,7 +49,8 @@ class LocalTextEmbeddingFunction(EmbeddingFunction[Documents]):
 
     def _embed_one(self, text: str) -> list[float]:
         vec = [0.0] * self.dim
-        tokens = _TOKEN_RE.findall(text.lower())
+        raw_tokens = _TOKEN_RE.findall(text.lower())
+        tokens = [t for t in raw_tokens if t not in _STOPWORDS] or raw_tokens
 
         features: list[tuple[str, float]] = []
         for tok in tokens:
