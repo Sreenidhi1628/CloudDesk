@@ -1,0 +1,25 @@
+# Python virtual environment
+venv/
+backend/venv/
+
+# Uploaded files & local metadata/vector data
+uploads/
+backend/uploads/
+backend/documents.json
+backend/chroma_data/
+
+# Environment variables & secrets
+.env
+backend/.env
+frontend/.env
+
+# Python cache files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
