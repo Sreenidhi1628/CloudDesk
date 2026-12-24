@@ -1,11 +1,9 @@
-"""CloudDesk Backend — Phase 2: FastAPI Setup & Document Upload.
+"""CloudDesk Backend — Phase 3: Upload, Text Extraction, Chunking & ChromaDB.
 
-This module provides simple endpoints to upload, list, and delete PDF and DOCX
-documents. Files are stored locally in backend/uploads/ with unique names, and
-their metadata is stored in backend/documents.json.
-
-Text extraction, ChromaDB indexing, authentication, and AI features will be
-added in later phases.
+Uploads PDF and DOCX files locally into backend/uploads/, extracts text page by
+page (PDF) or section by section (DOCX), splits it into overlapping chunks with
+source metadata, stores vectors in ChromaDB, and keeps document metadata in
+backend/documents.json.
 """
 
 from datetime import datetime, timezone
@@ -16,6 +14,10 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+
+from services.chunker_service import chunk_units
+from services.parser_service import extract_document
+from services.vector_service import vector_store
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -39,8 +41,8 @@ if not METADATA_FILE.exists():
 # ---------------------------------------------------------------------------
 app = FastAPI(
     title="CloudDesk API",
-    version="0.1.0",
-    description="Phase 2 backend for uploading, listing, and deleting PDF and DOCX documents.",
+    version="0.2.0",
+    description="CloudDesk backend for document upload, parsing, chunking, and ChromaDB indexing.",
 )
 
 # Allow local React dev server later (keeps CORS simple for development)
@@ -76,12 +78,13 @@ def save_documents(documents: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 @app.get("/api/v1/health", tags=["Health"])
 def health_check() -> dict:
-    """Simple check to confirm the API is running."""
+    """Simple check to confirm the API and ChromaDB store are running."""
     return {
         "status": "ok",
-        "phase": 2,
+        "phase": 3,
         "upload_dir": str(UPLOAD_DIR.name),
         "document_count": len(load_documents()),
+        "chromadb_chunks": vector_store.count(),
     }
 
 
@@ -153,13 +156,44 @@ async def upload_document(file: UploadFile = File(...)) -> dict:
         )
 
     now_iso = datetime.now(timezone.utc).isoformat()
+    file_type = extension.lstrip(".")
+
+    # Extract text, split into chunks with page/section tags, and index in ChromaDB
+    page_count: Optional[int] = None
+    section_count: Optional[int] = None
+    chunk_count = 0
+    doc_status = "ready"
+    error_message: Optional[str] = None
+
+    try:
+        units, page_count, section_count = extract_document(stored_path, file_type)
+        if not units:
+            doc_status = "failed"
+            error_message = "No readable text found in this document (scanned image PDFs are not supported)."
+        else:
+            chunks = chunk_units(
+                units=units,
+                document_id=document_id,
+                file_name=original_name,
+                file_type=file_type,
+            )
+            vector_store.add_chunks(chunks)
+            chunk_count = len(chunks)
+    except Exception as exc:
+        doc_status = "failed"
+        error_message = f"Failed to extract or index document: {exc}"
+
     record = {
         "id": document_id,
         "file_name": original_name,
         "stored_name": stored_name,
-        "file_type": extension.lstrip("."),
+        "file_type": file_type,
         "file_size_bytes": total_bytes,
-        "status": "pending",
+        "page_count": page_count,
+        "section_count": section_count,
+        "chunk_count": chunk_count,
+        "status": doc_status,
+        "error_message": error_message,
         "created_at": now_iso,
         "updated_at": now_iso,
     }
@@ -195,13 +229,39 @@ def list_documents(
     return documents
 
 
+@app.get("/api/v1/documents/{document_id}", tags=["Documents"])
+def get_document(document_id: str) -> dict:
+    """Return metadata for a single document."""
+    documents = load_documents()
+    target = next((doc for doc in documents if doc["id"] == document_id), None)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+    return target
+
+
+@app.get("/api/v1/documents/{document_id}/chunks", tags=["Documents"])
+def get_document_chunks(document_id: str) -> list[dict]:
+    """Return all indexed chunks stored in ChromaDB for a document."""
+    documents = load_documents()
+    target = next((doc for doc in documents if doc["id"] == document_id), None)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+    return vector_store.get_document_chunks(document_id)
+
+
 @app.delete(
     "/api/v1/documents/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Documents"],
 )
 def delete_document(document_id: str) -> None:
-    """Delete a document's file from uploads/ and remove its entry from documents.json."""
+    """Delete a document's file, ChromaDB vectors, and entry in documents.json."""
     documents = load_documents()
     target = next((doc for doc in documents if doc["id"] == document_id), None)
 
@@ -211,6 +271,7 @@ def delete_document(document_id: str) -> None:
             detail="Document not found.",
         )
 
+    vector_store.delete_document_chunks(document_id)
     stored_path = UPLOAD_DIR / target["stored_name"]
     stored_path.unlink(missing_ok=True)
 
