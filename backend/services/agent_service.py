@@ -100,11 +100,12 @@ def summarize_document(
     document_id: str,
     store: VectorStore,
     style: str = "brief",
+    user_id: Optional[str] = None,
     llm: Optional[LLMService] = None,
 ) -> dict:
     """Summarize all indexed chunks of a single document with verified citations."""
     llm_client = llm or llm_service
-    chunks = store.get_document_chunks(document_id)
+    chunks = store.get_document_chunks(document_id, user_id=user_id)
     if not chunks:
         return {
             "tool_used": "summarize_document",
@@ -148,11 +149,12 @@ def extract_key_info(
     document_id: str,
     store: VectorStore,
     focus: Optional[str] = None,
+    user_id: Optional[str] = None,
     llm: Optional[LLMService] = None,
 ) -> dict:
     """Extract structured key facts from one document, each backed by a real citation."""
     llm_client = llm or llm_service
-    chunks = store.get_document_chunks(document_id)
+    chunks = store.get_document_chunks(document_id, user_id=user_id)
     if not chunks:
         return {
             "tool_used": "extract_key_info",
@@ -203,6 +205,7 @@ def compare_documents(
     document_ids: list[str],
     store: VectorStore,
     focus: Optional[str] = None,
+    user_id: Optional[str] = None,
     llm: Optional[LLMService] = None,
 ) -> dict:
     """Compare 2 to 5 documents strictly using their indexed chunks."""
@@ -215,10 +218,10 @@ def compare_documents(
     combined_chunks: list[dict] = []
     for doc_id in document_ids:
         if focus:
-            matches = store.search_chunks(query=focus, top_k=5, document_ids=[doc_id])
-            selected = matches if matches else store.get_document_chunks(doc_id)[:5]
+            matches = store.search_chunks(query=focus, top_k=5, document_ids=[doc_id], user_id=user_id)
+            selected = matches if matches else store.get_document_chunks(doc_id, user_id=user_id)[:5]
         else:
-            selected = store.get_document_chunks(doc_id)[:6]
+            selected = store.get_document_chunks(doc_id, user_id=user_id)[:6]
         combined_chunks.extend(selected)
 
     if not combined_chunks:
@@ -283,6 +286,7 @@ def _agentic_search_and_answer(
     store: VectorStore,
     llm_client: LLMService,
     document_ids: Optional[list[str]] = None,
+    user_id: Optional[str] = None,
     top_k: int = 5,
     max_retries: int = MAX_SEARCH_RETRIES,
 ) -> dict:
@@ -292,7 +296,12 @@ def _agentic_search_and_answer(
     collected: list[dict] = []
 
     for attempt in range(max_retries + 1):
-        matches = store.search_chunks(query=query, top_k=top_k, document_ids=document_ids)
+        matches = store.search_chunks(
+            query=query,
+            top_k=top_k,
+            document_ids=document_ids,
+            user_id=user_id,
+        )
         relevant = [m for m in matches if m["distance"] <= MAX_COSINE_DISTANCE]
         collected = _dedupe_chunks(collected + relevant)
 
@@ -389,6 +398,7 @@ def run_agent(
     store: VectorStore,
     documents: list[dict],
     document_ids: Optional[list[str]] = None,
+    user_id: Optional[str] = None,
     llm: Optional[LLMService] = None,
     max_retries: int = MAX_SEARCH_RETRIES,
 ) -> dict:
@@ -410,7 +420,7 @@ def run_agent(
     plan_step = {"step": "plan", "tool": tool, "search_query": search_query, "reason": reason}
 
     if tool == "summarize_document" and len(available_docs) >= 1:
-        res = summarize_document(available_docs[0]["id"], store=store, llm=llm_client)
+        res = summarize_document(available_docs[0]["id"], store=store, user_id=user_id, llm=llm_client)
         return {
             "tool_used": "summarize_document",
             "content": res["summary"],
@@ -422,7 +432,7 @@ def run_agent(
         }
 
     if tool == "extract_key_info" and len(available_docs) >= 1:
-        res = extract_key_info(available_docs[0]["id"], store=store, focus=question, llm=llm_client)
+        res = extract_key_info(available_docs[0]["id"], store=store, focus=question, user_id=user_id, llm=llm_client)
         summary_lines = [f"- **{it['category']}**: {it['value']} ({it['location']})" for it in res["items"]]
         return {
             "tool_used": "extract_key_info",
@@ -436,7 +446,7 @@ def run_agent(
 
     if tool == "compare_documents" and len(available_docs) >= 2:
         target_ids = [d["id"] for d in available_docs[:5]]
-        res = compare_documents(target_ids, store=store, focus=question, llm=llm_client)
+        res = compare_documents(target_ids, store=store, focus=question, user_id=user_id, llm=llm_client)
         return {
             "tool_used": "compare_documents",
             "content": res["summary"],
@@ -455,6 +465,7 @@ def run_agent(
         store=store,
         llm_client=llm_client,
         document_ids=document_ids,
+        user_id=user_id,
         max_retries=max_retries,
     )
     res["steps"] = [plan_step] + res["steps"]

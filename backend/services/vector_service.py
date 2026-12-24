@@ -96,7 +96,7 @@ class VectorStore:
             embedding_function=self.embedding_function,
         )
 
-    def add_chunks(self, chunks: list[dict]) -> None:
+    def add_chunks(self, chunks: list[dict], user_id: str = "") -> None:
         """Store chunk texts, IDs, and citation metadata in ChromaDB."""
         if not chunks:
             return
@@ -105,6 +105,7 @@ class VectorStore:
         documents = [chunk["text"] for chunk in chunks]
         metadatas = [
             {
+                "user_id": str(chunk.get("user_id", user_id) or ""),
                 "document_id": chunk["document_id"],
                 "file_name": chunk["file_name"],
                 "file_type": chunk["file_type"],
@@ -123,10 +124,14 @@ class VectorStore:
         """Delete all vectors belonging to a specific document."""
         self.collection.delete(where={"document_id": document_id})
 
-    def get_document_chunks(self, document_id: str) -> list[dict]:
+    def get_document_chunks(self, document_id: str, user_id: Optional[str] = None) -> list[dict]:
         """Fetch all chunks for a document ordered by chunk_index."""
+        where_filter: dict = {"document_id": document_id}
+        if user_id:
+            where_filter = {"$and": [{"document_id": document_id}, {"user_id": user_id}]}
+
         result = self.collection.get(
-            where={"document_id": document_id},
+            where=where_filter,
             include=["documents", "metadatas"],
         )
 
@@ -158,18 +163,27 @@ class VectorStore:
         query: str,
         top_k: int = 5,
         document_ids: Optional[list[str]] = None,
+        user_id: Optional[str] = None,
     ) -> list[dict]:
         """Search ChromaDB for chunks most relevant to the query."""
         total = self.collection.count()
         if total == 0:
             return []
 
-        where_filter = None
+        clauses: list[dict] = []
+        if user_id:
+            clauses.append({"user_id": user_id})
         if document_ids:
             if len(document_ids) == 1:
-                where_filter = {"document_id": document_ids[0]}
+                clauses.append({"document_id": document_ids[0]})
             else:
-                where_filter = {"document_id": {"$in": document_ids}}
+                clauses.append({"document_id": {"$in": document_ids}})
+
+        where_filter = None
+        if len(clauses) == 1:
+            where_filter = clauses[0]
+        elif len(clauses) > 1:
+            where_filter = {"$and": clauses}
 
         n_results = min(top_k, total)
         query_kwargs = {

@@ -6,6 +6,7 @@ import {
   GitCompare,
   Layers,
   ListChecks,
+  LogOut,
   Search,
   Send,
   Sparkles,
@@ -19,8 +20,13 @@ import {
   deleteDocument,
   deleteFolder,
   extractKeyInfoDoc,
+  getMe,
+  getStoredToken,
   listDocuments,
   listFolders,
+  loginUser,
+  logoutUser,
+  registerUser,
   summarizeDoc,
   uploadDocument,
 } from "./api";
@@ -33,6 +39,13 @@ function formatBytes(bytes) {
 }
 
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authMode, setAuthMode] = useState("login"); // 'login' | 'register'
+  const [authForm, setAuthForm] = useState({ full_name: "", email: "", password: "" });
+  const [authError, setAuthError] = useState("");
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
   const [folders, setFolders] = useState([]);
   const [activeFolder, setActiveFolder] = useState("all"); // 'all' | 'root' | folderId
   const [newFolderName, setNewFolderName] = useState("");
@@ -51,6 +64,17 @@ export default function App() {
   const fileInputRef = useRef(null);
   const messagesEndRef = useRef(null);
 
+  useEffect(() => {
+    if (!getStoredToken()) {
+      setAuthChecking(false);
+      return;
+    }
+    getMe()
+      .then((profile) => setUser(profile))
+      .catch(() => logoutUser())
+      .finally(() => setAuthChecking(false));
+  }, []);
+
   const refreshFolders = useCallback(async () => {
     const data = await listFolders();
     setFolders(data);
@@ -63,10 +87,42 @@ export default function App() {
   }, [activeFolder, search]);
 
   useEffect(() => {
+    if (!user) return;
     Promise.all([refreshFolders(), refreshDocuments()]).catch((err) =>
       setError(err.message)
     );
-  }, [refreshFolders, refreshDocuments]);
+  }, [user, refreshFolders, refreshDocuments]);
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    setAuthError("");
+    setAuthSubmitting(true);
+    try {
+      if (authMode === "register") {
+        await registerUser(authForm);
+      }
+      const res = await loginUser({ email: authForm.email, password: authForm.password });
+      setUser(res.user);
+      setMessages([]);
+      setSelectedIds([]);
+      setActiveFolder("all");
+      setAuthForm({ full_name: "", email: "", password: "" });
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  function handleLogout() {
+    logoutUser();
+    setUser(null);
+    setFolders([]);
+    setDocuments([]);
+    setMessages([]);
+    setSelectedIds([]);
+    setError("");
+  }
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -246,6 +302,113 @@ export default function App() {
     }
   }
 
+  if (authChecking) {
+    return (
+      <div className="auth-screen">
+        <span style={{ color: "var(--ink-muted)", fontSize: 14 }}>Loading CloudDesk…</span>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">
+          <div className="brand">
+            <div className="brand-mark">C</div>
+            <span className="brand-name">CloudDesk</span>
+          </div>
+          <h1>{authMode === "login" ? "Sign in to your workspace" : "Create your account"}</h1>
+          <p className="auth-sub">
+            Your documents, folders, and chat history stay private to your account.
+          </p>
+
+          {authError && (
+            <div className="banner-error" style={{ margin: 0 }} role="alert">
+              <span>{authError}</span>
+            </div>
+          )}
+
+          <form className="auth-form" onSubmit={handleAuthSubmit}>
+            {authMode === "register" && (
+              <div className="auth-field">
+                <label htmlFor="full-name">Full name</label>
+                <input
+                  id="full-name"
+                  type="text"
+                  required
+                  value={authForm.full_name}
+                  onChange={(e) => setAuthForm((f) => ({ ...f, full_name: e.target.value }))}
+                  placeholder="Aarav Sharma"
+                />
+              </div>
+            )}
+            <div className="auth-field">
+              <label htmlFor="email">Email</label>
+              <input
+                id="email"
+                type="email"
+                required
+                value={authForm.email}
+                onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
+                placeholder="you@example.com"
+              />
+            </div>
+            <div className="auth-field">
+              <label htmlFor="password">Password</label>
+              <input
+                id="password"
+                type="password"
+                required
+                minLength={6}
+                value={authForm.password}
+                onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
+                placeholder="At least 6 characters"
+              />
+            </div>
+            <button className="btn-primary" type="submit" disabled={authSubmitting}>
+              {authSubmitting
+                ? "Please wait…"
+                : authMode === "login"
+                ? "Sign in"
+                : "Create account"}
+            </button>
+          </form>
+
+          <div className="auth-switch">
+            {authMode === "login" ? (
+              <>
+                New to CloudDesk?{" "}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode("register");
+                    setAuthError("");
+                  }}
+                >
+                  Create an account
+                </button>
+              </>
+            ) : (
+              <>
+                Already have an account?{" "}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode("login");
+                    setAuthError("");
+                  }}
+                >
+                  Sign in
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       {/* Sidebar: Folders */}
@@ -322,6 +485,20 @@ export default function App() {
               <FolderPlus size={15} />
             </button>
           </form>
+        </div>
+
+        <div className="sidebar-footer">
+          <span className="user-label" title={user.email}>
+            {user.full_name}
+          </span>
+          <button
+            className="btn-ghost"
+            onClick={handleLogout}
+            aria-label="Sign out"
+            title="Sign out"
+          >
+            <LogOut size={13} />
+          </button>
         </div>
       </aside>
 

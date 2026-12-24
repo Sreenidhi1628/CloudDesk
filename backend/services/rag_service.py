@@ -66,12 +66,18 @@ def answer_question(
     store: VectorStore,
     llm: Optional[LLMService] = None,
     document_ids: Optional[list[str]] = None,
+    user_id: Optional[str] = None,
     top_k: int = 5,
     max_distance: float = MAX_COSINE_DISTANCE,
 ) -> dict:
     """Retrieve relevant chunks, ask Gemini strictly, and verify returned citations."""
     llm_client = llm or llm_service
-    matches = store.search_chunks(query=question, top_k=top_k, document_ids=document_ids)
+    matches = store.search_chunks(
+        query=question,
+        top_k=top_k,
+        document_ids=document_ids,
+        user_id=user_id,
+    )
     relevant = [m for m in matches if m["distance"] <= max_distance]
 
     if not relevant:
