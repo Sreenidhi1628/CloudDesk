@@ -6,6 +6,7 @@ backend/venv/
 uploads/
 backend/uploads/
 backend/documents.json
+backend/folders.json
 backend/chroma_data/
 
 # Environment variables & secrets

@@ -1,0 +1,461 @@
+"""Agentic RAG orchestrator for CloudDesk (Phase 5).
+
+Supports an explicit Plan -> Search -> Check -> Retry loop (with a hard retry
+limit) plus four focused tools:
+  1. search_documents   - grounded Q&A with iterative query refinement
+  2. summarize_document - brief or detailed summary with verified citations
+  3. extract_key_info   - structured facts (dates, amounts, action items, etc.)
+  4. compare_documents  - similarities, differences, and citations across 2-5 docs
+"""
+
+from typing import Optional
+
+from services.llm_service import LLMService, llm_service
+from services.rag_service import (
+    GROUNDED_SYSTEM_PROMPT,
+    MAX_COSINE_DISTANCE,
+    NOT_FOUND_MESSAGE,
+    build_citations,
+    format_sources,
+)
+from services.vector_service import VectorStore
+
+MAX_SEARCH_RETRIES = 2
+
+PLANNER_SYSTEM_PROMPT = """You are the planning module of CloudDesk, an agentic document assistant.
+Given the user's request and available documents, choose the single best tool:
+- "search_documents": answering a specific question from documents.
+- "summarize_document": summarizing one document.
+- "extract_key_info": extracting structured facts (dates, amounts, deadlines, names, action items).
+- "compare_documents": comparing two or more documents.
+
+Return ONLY valid JSON:
+{
+  "tool": "search_documents",
+  "search_query": "focused keywords for vector search",
+  "reason": "short 1-sentence reason"
+}"""
+
+CHECK_RELEVANCE_PROMPT = """You verify whether retrieved document chunks contain enough evidence to answer the user's question.
+Return ONLY valid JSON:
+{
+  "sufficient": true,
+  "reason": "short reason",
+  "refined_query": "if sufficient is false, provide alternative keywords to search; else empty string"
+}"""
+
+SUMMARIZE_PROMPT = """Summarize the provided document SOURCES strictly without adding outside facts.
+Return ONLY valid JSON:
+{
+  "summary": "Clear summary paragraph(s).",
+  "key_points": ["Point 1", "Point 2"],
+  "cited_ids": ["C1", "C2"]
+}"""
+
+EXTRACT_PROMPT = """Extract key structured information ONLY from the provided document SOURCES.
+Focus on categories like Date / Deadline, Amount, Person / Organisation, Action Item, Policy / Term.
+Return ONLY valid JSON:
+{
+  "items": [
+    {
+      "category": "Date / Deadline",
+      "value": "Extracted fact",
+      "cited_id": "C1"
+    }
+  ]
+}"""
+
+COMPARE_PROMPT = """Compare the provided DOCUMENTS strictly using the SOURCES below.
+Return ONLY valid JSON:
+{
+  "summary": "Overall comparison summary.",
+  "similarities": ["Similarity 1"],
+  "differences": [
+    {
+      "aspect": "Topic being compared",
+      "details": [
+        {
+          "file_name": "exact file name",
+          "value": "what this document states",
+          "cited_id": "C1"
+        }
+      ]
+    }
+  ],
+  "cited_ids": ["C1", "C2"]
+}"""
+
+
+def _dedupe_chunks(chunks: list[dict]) -> list[dict]:
+    """Keep unique chunks by chroma_id, preserving the best (lowest) distance."""
+    best: dict[str, dict] = {}
+    for chunk in chunks:
+        cid = chunk["chroma_id"]
+        if cid not in best or chunk.get("distance", 1.0) < best[cid].get("distance", 1.0):
+            best[cid] = chunk
+    return sorted(best.values(), key=lambda c: c.get("distance", 0.0))
+
+
+def summarize_document(
+    document_id: str,
+    store: VectorStore,
+    style: str = "brief",
+    llm: Optional[LLMService] = None,
+) -> dict:
+    """Summarize all indexed chunks of a single document with verified citations."""
+    llm_client = llm or llm_service
+    chunks = store.get_document_chunks(document_id)
+    if not chunks:
+        return {
+            "tool_used": "summarize_document",
+            "document_id": document_id,
+            "file_name": "",
+            "style": style,
+            "summary": NOT_FOUND_MESSAGE,
+            "key_points": [],
+            "citations": [],
+            "is_grounded": False,
+        }
+
+    # Cap context gently to keep prompt size reasonable for student API quotas
+    selected = chunks[:24]
+    context_text, tag_map = format_sources(selected)
+    length_note = (
+        "Write a concise 2-3 sentence summary and 3-5 brief bullet points."
+        if style == "brief"
+        else "Write a thorough multi-paragraph summary and detailed key bullet points."
+    )
+    prompt = f"{length_note}\n\nSOURCES:\n{context_text}"
+    result = llm_client.generate_json(prompt, system_instruction=SUMMARIZE_PROMPT)
+
+    citations = build_citations(result.get("cited_ids") or [], tag_map)
+    if not citations and selected:
+        citations = build_citations([f"C{i}" for i in range(1, min(len(selected), 4) + 1)], tag_map)
+
+    return {
+        "tool_used": "summarize_document",
+        "document_id": document_id,
+        "file_name": selected[0]["file_name"],
+        "style": style,
+        "summary": str(result.get("summary") or "").strip(),
+        "key_points": [str(p) for p in (result.get("key_points") or [])],
+        "citations": citations,
+        "is_grounded": True,
+    }
+
+
+def extract_key_info(
+    document_id: str,
+    store: VectorStore,
+    focus: Optional[str] = None,
+    llm: Optional[LLMService] = None,
+) -> dict:
+    """Extract structured key facts from one document, each backed by a real citation."""
+    llm_client = llm or llm_service
+    chunks = store.get_document_chunks(document_id)
+    if not chunks:
+        return {
+            "tool_used": "extract_key_info",
+            "document_id": document_id,
+            "file_name": "",
+            "items": [],
+            "citations": [],
+            "is_grounded": False,
+        }
+
+    selected = chunks[:24]
+    context_text, tag_map = format_sources(selected)
+    focus_line = f"Focus especially on: {focus}." if focus else "Extract all important key facts."
+    prompt = f"{focus_line}\n\nSOURCES:\n{context_text}"
+    result = llm_client.generate_json(prompt, system_instruction=EXTRACT_PROMPT)
+
+    items: list[dict] = []
+    cited_ids: list[str] = []
+    for raw in result.get("items") or []:
+        if not isinstance(raw, dict):
+            continue
+        cid = str(raw.get("cited_id") or "").strip().strip("[]")
+        if cid not in tag_map:
+            continue
+        chunk = tag_map[cid]
+        cited_ids.append(cid)
+        items.append(
+            {
+                "category": str(raw.get("category") or "Fact"),
+                "value": str(raw.get("value") or "").strip(),
+                "file_name": chunk["file_name"],
+                "location": chunk["location"],
+                "snippet": chunk["text"][:220].strip(),
+            }
+        )
+
+    return {
+        "tool_used": "extract_key_info",
+        "document_id": document_id,
+        "file_name": selected[0]["file_name"],
+        "items": items,
+        "citations": build_citations(cited_ids, tag_map),
+        "is_grounded": len(items) > 0,
+    }
+
+
+def compare_documents(
+    document_ids: list[str],
+    store: VectorStore,
+    focus: Optional[str] = None,
+    llm: Optional[LLMService] = None,
+) -> dict:
+    """Compare 2 to 5 documents strictly using their indexed chunks."""
+    llm_client = llm or llm_service
+    if len(document_ids) < 2:
+        raise ValueError("Please select at least 2 documents to compare.")
+    if len(document_ids) > 5:
+        raise ValueError("You can compare at most 5 documents at once.")
+
+    combined_chunks: list[dict] = []
+    for doc_id in document_ids:
+        if focus:
+            matches = store.search_chunks(query=focus, top_k=5, document_ids=[doc_id])
+            selected = matches if matches else store.get_document_chunks(doc_id)[:5]
+        else:
+            selected = store.get_document_chunks(doc_id)[:6]
+        combined_chunks.extend(selected)
+
+    if not combined_chunks:
+        return {
+            "tool_used": "compare_documents",
+            "source_document_ids": document_ids,
+            "summary": NOT_FOUND_MESSAGE,
+            "similarities": [],
+            "differences": [],
+            "citations": [],
+            "is_grounded": False,
+        }
+
+    context_text, tag_map = format_sources(combined_chunks)
+    focus_line = f"Focus comparison on: {focus}." if focus else "Compare the main themes and terms."
+    prompt = f"{focus_line}\n\nSOURCES:\n{context_text}"
+    result = llm_client.generate_json(prompt, system_instruction=COMPARE_PROMPT)
+
+    # Verify citations inside differences
+    clean_differences: list[dict] = []
+    all_cited_ids: list[str] = list(result.get("cited_ids") or [])
+    for diff in result.get("differences") or []:
+        if not isinstance(diff, dict):
+            continue
+        details: list[dict] = []
+        for det in diff.get("details") or []:
+            if not isinstance(det, dict):
+                continue
+            cid = str(det.get("cited_id") or "").strip().strip("[]")
+            chunk = tag_map.get(cid)
+            if chunk:
+                all_cited_ids.append(cid)
+                details.append(
+                    {
+                        "file_name": chunk["file_name"],
+                        "value": str(det.get("value") or "").strip(),
+                        "location": chunk["location"],
+                    }
+                )
+        if details:
+            clean_differences.append(
+                {
+                    "aspect": str(diff.get("aspect") or "Aspect"),
+                    "details": details,
+                }
+            )
+
+    return {
+        "tool_used": "compare_documents",
+        "source_document_ids": document_ids,
+        "summary": str(result.get("summary") or "").strip(),
+        "similarities": [str(s) for s in (result.get("similarities") or [])],
+        "differences": clean_differences,
+        "citations": build_citations(all_cited_ids, tag_map),
+        "is_grounded": True,
+    }
+
+
+def _agentic_search_and_answer(
+    question: str,
+    initial_query: str,
+    store: VectorStore,
+    llm_client: LLMService,
+    document_ids: Optional[list[str]] = None,
+    top_k: int = 5,
+    max_retries: int = MAX_SEARCH_RETRIES,
+) -> dict:
+    """Search -> Check -> Retry loop (bounded by max_retries) for grounded Q&A."""
+    steps: list[dict] = []
+    query = initial_query or question
+    collected: list[dict] = []
+
+    for attempt in range(max_retries + 1):
+        matches = store.search_chunks(query=query, top_k=top_k, document_ids=document_ids)
+        relevant = [m for m in matches if m["distance"] <= MAX_COSINE_DISTANCE]
+        collected = _dedupe_chunks(collected + relevant)
+
+        steps.append(
+            {
+                "step": f"search_attempt_{attempt + 1}",
+                "query": query,
+                "matches_found": len(relevant),
+            }
+        )
+
+        if not collected:
+            # No close chunks yet — ask planner to refine query if retries remain
+            if attempt < max_retries:
+                rewrite = llm_client.generate_json(
+                    f"Question: {question}\nPrevious search query returned no matches: {query}\nSuggest better keywords.",
+                    system_instruction=CHECK_RELEVANCE_PROMPT,
+                )
+                refined = str(rewrite.get("refined_query") or "").strip()
+                if refined and refined.lower() != query.lower():
+                    steps.append({"step": "retry_refine", "refined_query": refined})
+                    query = refined
+                    continue
+            break
+
+        # Check if the retrieved chunks are actually sufficient to answer
+        context_text, _ = format_sources(collected[:top_k])
+        check = llm_client.generate_json(
+            f"QUESTION: {question}\n\nRETRIEVED CHUNKS:\n{context_text}",
+            system_instruction=CHECK_RELEVANCE_PROMPT,
+        )
+        sufficient = bool(check.get("sufficient", False))
+        steps.append(
+            {
+                "step": f"check_attempt_{attempt + 1}",
+                "sufficient": sufficient,
+                "reason": str(check.get("reason") or ""),
+            }
+        )
+
+        if sufficient:
+            break
+
+        if attempt < max_retries:
+            refined = str(check.get("refined_query") or "").strip()
+            if refined and refined.lower() != query.lower():
+                steps.append({"step": "retry_refine", "refined_query": refined})
+                query = refined
+                continue
+        break
+
+    if not collected:
+        return {
+            "tool_used": "search_documents",
+            "content": NOT_FOUND_MESSAGE,
+            "is_grounded": False,
+            "citations": [],
+            "steps": steps,
+            "retries_used": max(0, sum(1 for s in steps if s["step"].startswith("retry_"))),
+        }
+
+    final_chunks = collected[:top_k]
+    context_text, tag_map = format_sources(final_chunks)
+    answer_data = llm_client.generate_json(
+        f"SOURCES:\n{context_text}\n\nUSER QUESTION: {question}",
+        system_instruction=GROUNDED_SYSTEM_PROMPT,
+    )
+    found = bool(answer_data.get("found", False))
+    answer = str(answer_data.get("answer") or "").strip()
+    citations = build_citations(answer_data.get("cited_ids") or [], tag_map)
+
+    if not found or not answer or not citations:
+        return {
+            "tool_used": "search_documents",
+            "content": NOT_FOUND_MESSAGE,
+            "is_grounded": False,
+            "citations": [],
+            "steps": steps,
+            "retries_used": max(0, sum(1 for s in steps if s["step"].startswith("retry_"))),
+        }
+
+    return {
+        "tool_used": "search_documents",
+        "content": answer,
+        "is_grounded": True,
+        "citations": citations,
+        "steps": steps,
+        "retries_used": max(0, sum(1 for s in steps if s["step"].startswith("retry_"))),
+    }
+
+
+def run_agent(
+    question: str,
+    store: VectorStore,
+    documents: list[dict],
+    document_ids: Optional[list[str]] = None,
+    llm: Optional[LLMService] = None,
+    max_retries: int = MAX_SEARCH_RETRIES,
+) -> dict:
+    """Plan which tool to run, execute it, check results, and return trace steps."""
+    llm_client = llm or llm_service
+    available_docs = [
+        d for d in documents if (not document_ids or d["id"] in document_ids) and d.get("status") == "ready"
+    ]
+    doc_list_text = "\n".join(f"- {d['file_name']} (id={d['id']})" for d in available_docs) or "None"
+
+    plan = llm_client.generate_json(
+        f"USER REQUEST: {question}\n\nAVAILABLE DOCUMENTS:\n{doc_list_text}",
+        system_instruction=PLANNER_SYSTEM_PROMPT,
+    )
+    tool = str(plan.get("tool") or "search_documents").strip()
+    search_query = str(plan.get("search_query") or question).strip()
+    reason = str(plan.get("reason") or "")
+
+    plan_step = {"step": "plan", "tool": tool, "search_query": search_query, "reason": reason}
+
+    if tool == "summarize_document" and len(available_docs) >= 1:
+        res = summarize_document(available_docs[0]["id"], store=store, llm=llm_client)
+        return {
+            "tool_used": "summarize_document",
+            "content": res["summary"],
+            "key_points": res["key_points"],
+            "citations": res["citations"],
+            "is_grounded": res["is_grounded"],
+            "steps": [plan_step, {"step": "execute", "tool": "summarize_document"}],
+            "retries_used": 0,
+        }
+
+    if tool == "extract_key_info" and len(available_docs) >= 1:
+        res = extract_key_info(available_docs[0]["id"], store=store, focus=question, llm=llm_client)
+        summary_lines = [f"- **{it['category']}**: {it['value']} ({it['location']})" for it in res["items"]]
+        return {
+            "tool_used": "extract_key_info",
+            "content": "\n".join(summary_lines) if summary_lines else NOT_FOUND_MESSAGE,
+            "items": res["items"],
+            "citations": res["citations"],
+            "is_grounded": res["is_grounded"],
+            "steps": [plan_step, {"step": "execute", "tool": "extract_key_info"}],
+            "retries_used": 0,
+        }
+
+    if tool == "compare_documents" and len(available_docs) >= 2:
+        target_ids = [d["id"] for d in available_docs[:5]]
+        res = compare_documents(target_ids, store=store, focus=question, llm=llm_client)
+        return {
+            "tool_used": "compare_documents",
+            "content": res["summary"],
+            "similarities": res["similarities"],
+            "differences": res["differences"],
+            "citations": res["citations"],
+            "is_grounded": res["is_grounded"],
+            "steps": [plan_step, {"step": "execute", "tool": "compare_documents"}],
+            "retries_used": 0,
+        }
+
+    # Default / Q&A: run the bounded Plan -> Search -> Check -> Retry loop
+    res = _agentic_search_and_answer(
+        question=question,
+        initial_query=search_query,
+        store=store,
+        llm_client=llm_client,
+        document_ids=document_ids,
+        max_retries=max_retries,
+    )
+    res["steps"] = [plan_step] + res["steps"]
+    return res
