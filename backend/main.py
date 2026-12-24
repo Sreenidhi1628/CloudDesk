@@ -202,8 +202,18 @@ class ChatSessionCreate(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Health
+# Health & Root
 # ---------------------------------------------------------------------------
+@app.get("/", tags=["Health"])
+def root() -> dict:
+    return {
+        "name": "CloudDesk API",
+        "status": "running",
+        "health": "/api/v1/health",
+        "docs": "/docs",
+    }
+
+
 @app.get("/api/v1/health", tags=["Health"])
 def health_check() -> dict:
     db_ok = check_db_connection()
