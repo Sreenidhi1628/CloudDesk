@@ -7,12 +7,14 @@ import sys
 from fastapi.testclient import TestClient
 import pytest
 from reportlab.pdfgen import canvas
+from sqlalchemy.orm import sessionmaker
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
 import main
-from services.rag_service import NOT_FOUND_MESSAGE, answer_question, build_citations
+from services import cloudinary_service, db as db_mod
+from services.rag_service import NOT_FOUND_MESSAGE, build_citations
 from services.vector_service import VectorStore
 
 
@@ -31,27 +33,51 @@ def make_pdf_bytes(pages: list[str]) -> bytes:
 
 @pytest.fixture
 def rag_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    uploads = tmp_path / "uploads"
-    uploads.mkdir()
-    metadata = tmp_path / "documents.json"
-    metadata.write_text("[]", encoding="utf-8")
-    store = VectorStore(persist_dir=tmp_path / "chroma_data", collection_name="test_rag")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test_secret_key_for_phase4_that_is_long_enough_1234")
+    engine = db_mod.build_engine(f"sqlite:///{tmp_path / 'test_p4.db'}")
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db_mod.Base.metadata.create_all(bind=engine)
 
-    monkeypatch.setattr(main, "UPLOAD_DIR", uploads)
-    monkeypatch.setattr(main, "METADATA_FILE", metadata)
+    def override_get_db():
+        session = TestingSession()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    store = VectorStore(persist_dir=tmp_path / "chroma_data", collection_name="test_rag")
     monkeypatch.setattr(main, "vector_store", store)
+    monkeypatch.setattr(
+        cloudinary_service,
+        "upload_raw_file",
+        lambda path, pid: (f"clouddesk/{pid}", f"https://res.cloudinary.com/demo/raw/upload/{pid}"),
+    )
+    monkeypatch.setattr(cloudinary_service, "delete_raw_file", lambda pid: None)
+    main.app.dependency_overrides[db_mod.get_db] = override_get_db
 
     client = TestClient(main.app)
+    client.post(
+        "/api/v1/auth/register",
+        json={"full_name": "RAG Tester", "email": "p4@example.com", "password": "password123"},
+    )
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "p4@example.com", "password": "password123"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
     pdf_bytes = make_pdf_bytes([
         "CloudDesk Overview: CloudDesk helps students manage PDF and DOCX files with AI search.",
         "Submission Schedule: The final thesis deadline is 15 March 2027 and viva is 2 April 2027.",
     ])
     resp = client.post(
         "/api/v1/documents/upload",
+        headers=headers,
         files={"file": ("thesis_guide.pdf", pdf_bytes, "application/pdf")},
     )
     assert resp.status_code == 201
-    return client, resp.json(), store
+    yield client, headers, resp.json(), store
+    main.app.dependency_overrides.clear()
 
 
 def test_build_citations_filters_invented_ids():
@@ -70,9 +96,10 @@ def test_build_citations_filters_invented_ids():
 
 
 def test_chat_returns_not_found_when_no_relevant_chunks(rag_env):
-    client, _, _ = rag_env
+    client, headers, _, _ = rag_env
     resp = client.post(
         "/api/v1/chat",
+        headers=headers,
         json={"question": "What is the recipe for chocolate lava cake?"},
     )
     assert resp.status_code == 200, resp.text
@@ -83,9 +110,10 @@ def test_chat_returns_not_found_when_no_relevant_chunks(rag_env):
 
 
 def test_chat_answers_from_pdf_with_live_gemini_and_citations(rag_env):
-    client, doc, _ = rag_env
+    client, headers, doc, _ = rag_env
     resp = client.post(
         "/api/v1/chat",
+        headers=headers,
         json={
             "question": "When is the final thesis submission deadline?",
             "document_ids": [doc["id"]],

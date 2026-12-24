@@ -1,4 +1,4 @@
-"""Phase 3 tests: PDF/DOCX extraction, chunking, and ChromaDB indexing."""
+"""Phase 3 tests: PDF/DOCX extraction, chunking, and ChromaDB indexing (with Auth + DB)."""
 
 import io
 from pathlib import Path
@@ -8,13 +8,14 @@ from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 import pytest
 from reportlab.pdfgen import canvas
+from sqlalchemy.orm import sessionmaker
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
 import main
+from services import cloudinary_service, db as db_mod
 from services.chunker_service import chunk_units, split_text_with_overlap
-from services.parser_service import extract_document
 from services.vector_service import VectorStore
 
 
@@ -45,19 +46,43 @@ def make_docx_bytes(sections: list[tuple[str, str]]) -> bytes:
 
 @pytest.fixture
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Redirect uploads, metadata JSON, and ChromaDB to a temp folder per test."""
-    uploads = tmp_path / "uploads"
-    uploads.mkdir()
-    metadata = tmp_path / "documents.json"
-    metadata.write_text("[]", encoding="utf-8")
-    store = VectorStore(persist_dir=tmp_path / "chroma_data", collection_name="test_chunks")
+    """Run FastAPI with isolated SQLite DB, ChromaDB, and mocked Cloudinary."""
+    monkeypatch.setenv("JWT_SECRET_KEY", "test_secret_key_for_phase3_that_is_long_enough_1234")
+    engine = db_mod.build_engine(f"sqlite:///{tmp_path / 'test_p3.db'}")
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db_mod.Base.metadata.create_all(bind=engine)
 
-    monkeypatch.setattr(main, "UPLOAD_DIR", uploads)
-    monkeypatch.setattr(main, "METADATA_FILE", metadata)
+    def override_get_db():
+        session = TestingSession()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    store = VectorStore(persist_dir=tmp_path / "chroma_data", collection_name="test_p3_chunks")
     monkeypatch.setattr(main, "vector_store", store)
+    monkeypatch.setattr(
+        cloudinary_service,
+        "upload_raw_file",
+        lambda path, pid: (f"clouddesk/{pid}", f"https://res.cloudinary.com/demo/raw/upload/{pid}"),
+    )
+    monkeypatch.setattr(cloudinary_service, "delete_raw_file", lambda pid: None)
+    main.app.dependency_overrides[db_mod.get_db] = override_get_db
 
     client = TestClient(main.app)
-    return client, uploads, store
+    client.post(
+        "/api/v1/auth/register",
+        json={"full_name": "Tester", "email": "p3@example.com", "password": "password123"},
+    )
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "p3@example.com", "password": "password123"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    user_id = client.get("/api/v1/auth/me", headers=headers).json()["id"]
+
+    yield client, headers, user_id, store
+    main.app.dependency_overrides.clear()
 
 
 def test_split_text_with_overlap():
@@ -65,7 +90,6 @@ def test_split_text_with_overlap():
     chunks = split_text_with_overlap(long_text, chunk_size=200, overlap=40)
     assert len(chunks) > 1
     assert all(len(c) <= 200 for c in chunks)
-    # Consecutive chunks should share overlapping words
     assert any(w in chunks[1] for w in chunks[0].split()[-5:])
 
 
@@ -84,7 +108,7 @@ def test_chunk_units_preserves_metadata():
 
 
 def test_pdf_upload_indexes_pages_and_cleans_up_on_delete(isolated_env):
-    client, uploads, store = isolated_env
+    client, headers, user_id, store = isolated_env
 
     pdf_bytes = make_pdf_bytes([
         "Project Overview: CloudDesk is a document management platform.",
@@ -92,6 +116,7 @@ def test_pdf_upload_indexes_pages_and_cleans_up_on_delete(isolated_env):
     ])
     resp = client.post(
         "/api/v1/documents/upload",
+        headers=headers,
         files={"file": ("proposal.pdf", pdf_bytes, "application/pdf")},
     )
     assert resp.status_code == 201, resp.text
@@ -101,30 +126,26 @@ def test_pdf_upload_indexes_pages_and_cleans_up_on_delete(isolated_env):
     assert doc["chunk_count"] == 2
     assert store.count() == 2
 
-    # Inspect chunks endpoint
-    chunks_resp = client.get(f"/api/v1/documents/{doc['id']}/chunks")
+    chunks_resp = client.get(f"/api/v1/documents/{doc['id']}/chunks", headers=headers)
     assert chunks_resp.status_code == 200
     chunks = chunks_resp.json()
     assert chunks[0]["file_name"] == "proposal.pdf"
     assert chunks[0]["location"] == "Page 1"
     assert chunks[1]["location"] == "Page 2"
 
-    # Semantic search should find Page 2 for deadline question
-    matches = store.search_chunks("When is the final report deadline?", top_k=1)
+    matches = store.search_chunks("When is the final report deadline?", top_k=1, user_id=user_id)
     assert len(matches) == 1
     assert matches[0]["location"] == "Page 2"
     assert "15 March 2027" in matches[0]["text"]
 
-    # Delete removes file, metadata, and ChromaDB vectors
-    del_resp = client.delete(f"/api/v1/documents/{doc['id']}")
+    del_resp = client.delete(f"/api/v1/documents/{doc['id']}", headers=headers)
     assert del_resp.status_code == 204
     assert store.count() == 0
-    assert not (uploads / doc["stored_name"]).exists()
-    assert client.get(f"/api/v1/documents/{doc['id']}").status_code == 404
+    assert client.get(f"/api/v1/documents/{doc['id']}", headers=headers).status_code == 404
 
 
 def test_docx_upload_indexes_sections(isolated_env):
-    client, _, store = isolated_env
+    client, headers, user_id, store = isolated_env
 
     docx_bytes = make_docx_bytes([
         ("Overview", "This agreement defines cloud hosting services."),
@@ -132,6 +153,7 @@ def test_docx_upload_indexes_sections(isolated_env):
     ])
     resp = client.post(
         "/api/v1/documents/upload",
+        headers=headers,
         files={
             "file": (
                 "agreement.docx",
@@ -146,21 +168,22 @@ def test_docx_upload_indexes_sections(isolated_env):
     assert doc["section_count"] == 2
     assert doc["chunk_count"] == 2
 
-    chunks = client.get(f"/api/v1/documents/{doc['id']}/chunks").json()
+    chunks = client.get(f"/api/v1/documents/{doc['id']}/chunks", headers=headers).json()
     assert chunks[0]["location"] == "Section: Overview"
     assert chunks[1]["location"] == "Section: Termination"
 
-    matches = store.search_chunks("How many days notice to terminate?", top_k=1)
+    matches = store.search_chunks("How many days notice to terminate?", top_k=1, user_id=user_id)
     assert len(matches) == 1
     assert matches[0]["section_title"] == "Termination"
     assert "30 days" in matches[0]["text"]
 
 
 def test_corrupt_pdf_marks_failed_gracefully(isolated_env):
-    client, _, store = isolated_env
+    client, headers, _, store = isolated_env
 
     resp = client.post(
         "/api/v1/documents/upload",
+        headers=headers,
         files={"file": ("broken.pdf", b"not a real pdf file", "application/pdf")},
     )
     assert resp.status_code == 201
