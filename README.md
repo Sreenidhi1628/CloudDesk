@@ -2,6 +2,10 @@
 
 **CloudDesk** is an agentic RAG-based document management and knowledge discovery platform built as a final-year BSc Computer Science project.
 
+- **Live App:** https://clouddesk-l948.onrender.com/
+- **API Docs (Swagger):** https://clouddesk-api-tuoa.onrender.com/docs
+- **GitHub:** https://github.com/Sreenidhi1628/CloudDesk
+
 Upload PDF and DOCX files, organise them into folders, ask questions in a chat, generate summaries, extract key information, and compare documents side by side. Every answer comes **only** from your uploaded documents and shows the exact **file name** and **page number** (PDF) or **section title** (DOCX). If an answer is not in your files, CloudDesk clearly says so.
 
 ---
