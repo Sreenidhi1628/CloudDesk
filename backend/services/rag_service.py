@@ -18,9 +18,12 @@ GROUNDED_SYSTEM_PROMPT = """You are CloudDesk, a strict document question-answer
 RULES (MUST FOLLOW):
 1. Answer ONLY using facts explicitly stated in the provided SOURCES below.
 2. Do NOT use outside knowledge, assumptions, or general facts not in SOURCES.
-3. If the SOURCES do not clearly answer the user's question, set "found": false, "answer": "I could not find this information in your uploaded documents.", and "cited_ids": [].
-4. When "found": true, list every source tag you relied on in "cited_ids" (for example ["C1", "C2"]).
-5. Return ONLY a valid JSON object matching this exact schema:
+3. NEVER ask the user to choose, select, or specify a particular document. Always answer directly by searching and combining information across ALL provided SOURCES.
+4. If the answer spans multiple documents, combine the relevant facts into one clear answer and include every file's source tag in "cited_ids".
+5. If documents disagree or give conflicting values, explicitly state what EACH document says (naming each file) and cite every conflicting source tag in "cited_ids".
+6. If the SOURCES do not clearly answer the user's question, set "found": false, "answer": "I could not find this information in your uploaded documents.", and "cited_ids": [].
+7. When "found": true, list every source tag you relied on in "cited_ids" (for example ["C1", "C2"]).
+8. Return ONLY a valid JSON object matching this exact schema:
 {
   "found": true,
   "answer": "Concise grounded answer here.",
@@ -67,14 +70,16 @@ def answer_question(
     llm: Optional[LLMService] = None,
     document_ids: Optional[list[str]] = None,
     user_id: Optional[str] = None,
-    top_k: int = 5,
+    top_k: int = 8,
+    per_doc_limit: int = 2,
     max_distance: float = MAX_COSINE_DISTANCE,
 ) -> dict:
-    """Retrieve relevant chunks, ask Gemini strictly, and verify returned citations."""
+    """Retrieve balanced chunks across documents, ask Gemini strictly, and verify citations."""
     llm_client = llm or llm_service
-    matches = store.search_chunks(
+    matches = store.search_chunks_balanced(
         query=question,
         top_k=top_k,
+        per_doc_limit=per_doc_limit,
         document_ids=document_ids,
         user_id=user_id,
     )

@@ -178,7 +178,7 @@ class DocumentUpdate(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     document_ids: Optional[list[str]] = None
-    top_k: int = Field(default=5, ge=1, le=12)
+    top_k: int = Field(default=8, ge=1, le=20)
 
 
 class AgentChatRequest(BaseModel):

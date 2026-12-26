@@ -8,6 +8,8 @@ limit) plus four focused tools:
   4. compare_documents  - similarities, differences, and citations across 2-5 docs
 """
 
+from pathlib import Path
+import re
 from typing import Optional
 
 from services.llm_service import LLMService, llm_service
@@ -24,10 +26,12 @@ MAX_SEARCH_RETRIES = 2
 
 PLANNER_SYSTEM_PROMPT = """You are the planning module of CloudDesk, an agentic document assistant.
 Given the user's request and available documents, choose the single best tool:
-- "search_documents": answering a specific question from documents.
-- "summarize_document": summarizing one document.
+- "search_documents": answering a specific question across ALL available documents (default choice).
+- "summarize_document": summarizing a specific single document named or selected by the user.
 - "extract_key_info": extracting structured facts (dates, amounts, deadlines, names, action items).
-- "compare_documents": comparing two or more documents.
+- "compare_documents": comparing two or more documents (even if the user did not name them explicitly).
+
+IMPORTANT: NEVER ask the user to choose, pick, or specify a document. CloudDesk automatically searches across all ready documents.
 
 Return ONLY valid JSON:
 {
@@ -36,7 +40,7 @@ Return ONLY valid JSON:
   "reason": "short 1-sentence reason"
 }"""
 
-CHECK_RELEVANCE_PROMPT = """You verify whether retrieved document chunks contain enough evidence to answer the user's question.
+CHECK_RELEVANCE_PROMPT = """You verify whether retrieved document chunks contain enough evidence to answer the user's question (including across multiple documents if relevant or conflicting).
 Return ONLY valid JSON:
 {
   "sufficient": true,
@@ -84,6 +88,56 @@ Return ONLY valid JSON:
   ],
   "cited_ids": ["C1", "C2"]
 }"""
+
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _rank_relevant_documents(
+    query: str,
+    store: VectorStore,
+    available_docs: list[dict],
+    user_id: Optional[str] = None,
+    max_docs: int = 5,
+    max_distance: float = MAX_COSINE_DISTANCE,
+) -> list[dict]:
+    """Rank available documents by relevance to the query (vector similarity + filename match)."""
+    if not available_docs:
+        return []
+
+    query_tokens = {t for t in _WORD_RE.findall(query.lower()) if len(t) >= 3}
+    doc_ids = [d["id"] for d in available_docs]
+
+    # Gather vector matches across all available docs
+    matches = store.search_chunks_balanced(
+        query=query,
+        top_k=min(max(len(available_docs) * 3, 12), 30),
+        per_doc_limit=2,
+        document_ids=doc_ids,
+        user_id=user_id,
+    )
+    best_distance: dict[str, float] = {}
+    for m in matches:
+        did = m["document_id"]
+        dist = float(m.get("distance", 1.0))
+        if did not in best_distance or dist < best_distance[did]:
+            best_distance[did] = dist
+
+    scored: list[tuple[float, dict]] = []
+    for doc in available_docs:
+        did = doc["id"]
+        stem_tokens = set(_WORD_RE.findall(Path(doc.get("file_name", "")).stem.lower()))
+        name_overlap = len(query_tokens & stem_tokens)
+        dist = best_distance.get(did)
+
+        # Keep documents that match by name OR have a relevant chunk within threshold
+        if name_overlap > 0 or (dist is not None and dist <= max_distance):
+            sim_score = (1.0 - min(dist, 1.0)) if dist is not None else 0.0
+            total_score = sim_score + (name_overlap * 0.75)
+            scored.append((total_score, doc))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [doc for _, doc in scored[:max_docs]]
 
 
 def _dedupe_chunks(chunks: list[dict]) -> list[dict]:
@@ -287,18 +341,20 @@ def _agentic_search_and_answer(
     llm_client: LLMService,
     document_ids: Optional[list[str]] = None,
     user_id: Optional[str] = None,
-    top_k: int = 5,
+    top_k: int = 8,
+    per_doc_limit: int = 2,
     max_retries: int = MAX_SEARCH_RETRIES,
 ) -> dict:
-    """Search -> Check -> Retry loop (bounded by max_retries) for grounded Q&A."""
+    """Search -> Check -> Retry loop (bounded by max_retries) across all matching documents."""
     steps: list[dict] = []
     query = initial_query or question
     collected: list[dict] = []
 
     for attempt in range(max_retries + 1):
-        matches = store.search_chunks(
+        matches = store.search_chunks_balanced(
             query=query,
             top_k=top_k,
+            per_doc_limit=per_doc_limit,
             document_ids=document_ids,
             user_id=user_id,
         )
@@ -420,43 +476,82 @@ def run_agent(
     plan_step = {"step": "plan", "tool": tool, "search_query": search_query, "reason": reason}
 
     if tool == "summarize_document" and len(available_docs) >= 1:
-        res = summarize_document(available_docs[0]["id"], store=store, user_id=user_id, llm=llm_client)
-        return {
-            "tool_used": "summarize_document",
-            "content": res["summary"],
-            "key_points": res["key_points"],
-            "citations": res["citations"],
-            "is_grounded": res["is_grounded"],
-            "steps": [plan_step, {"step": "execute", "tool": "summarize_document"}],
-            "retries_used": 0,
-        }
+        ranked = (
+            available_docs
+            if document_ids
+            else _rank_relevant_documents(question, store, available_docs, user_id=user_id, max_docs=1)
+        )
+        if len(ranked) == 1:
+            target_doc = ranked[0]
+            res = summarize_document(target_doc["id"], store=store, user_id=user_id, llm=llm_client)
+            return {
+                "tool_used": "summarize_document",
+                "content": res["summary"],
+                "key_points": res["key_points"],
+                "citations": res["citations"],
+                "is_grounded": res["is_grounded"],
+                "steps": [
+                    plan_step,
+                    {"step": "execute", "tool": "summarize_document", "document": target_doc["file_name"]},
+                ],
+                "retries_used": 0,
+            }
 
     if tool == "extract_key_info" and len(available_docs) >= 1:
-        res = extract_key_info(available_docs[0]["id"], store=store, focus=question, user_id=user_id, llm=llm_client)
-        summary_lines = [f"- **{it['category']}**: {it['value']} ({it['location']})" for it in res["items"]]
-        return {
-            "tool_used": "extract_key_info",
-            "content": "\n".join(summary_lines) if summary_lines else NOT_FOUND_MESSAGE,
-            "items": res["items"],
-            "citations": res["citations"],
-            "is_grounded": res["is_grounded"],
-            "steps": [plan_step, {"step": "execute", "tool": "extract_key_info"}],
-            "retries_used": 0,
-        }
+        ranked = (
+            available_docs
+            if document_ids
+            else _rank_relevant_documents(question, store, available_docs, user_id=user_id, max_docs=1)
+        )
+        if len(ranked) == 1:
+            target_doc = ranked[0]
+            res = extract_key_info(target_doc["id"], store=store, focus=question, user_id=user_id, llm=llm_client)
+            summary_lines = [f"- **{it['category']}**: {it['value']} ({it['location']})" for it in res["items"]]
+            return {
+                "tool_used": "extract_key_info",
+                "content": "\n".join(summary_lines) if summary_lines else NOT_FOUND_MESSAGE,
+                "items": res["items"],
+                "citations": res["citations"],
+                "is_grounded": res["is_grounded"],
+                "steps": [
+                    plan_step,
+                    {"step": "execute", "tool": "extract_key_info", "document": target_doc["file_name"]},
+                ],
+                "retries_used": 0,
+            }
 
     if tool == "compare_documents" and len(available_docs) >= 2:
-        target_ids = [d["id"] for d in available_docs[:5]]
-        res = compare_documents(target_ids, store=store, focus=question, user_id=user_id, llm=llm_client)
-        return {
-            "tool_used": "compare_documents",
-            "content": res["summary"],
-            "similarities": res["similarities"],
-            "differences": res["differences"],
-            "citations": res["citations"],
-            "is_grounded": res["is_grounded"],
-            "steps": [plan_step, {"step": "execute", "tool": "compare_documents"}],
-            "retries_used": 0,
-        }
+        ranked = (
+            available_docs[:5]
+            if document_ids
+            else _rank_relevant_documents(
+                search_query or question,
+                store,
+                available_docs,
+                user_id=user_id,
+                max_docs=5,
+            )
+        )
+        if len(ranked) >= 2:
+            target_ids = [d["id"] for d in ranked]
+            res = compare_documents(target_ids, store=store, focus=question, user_id=user_id, llm=llm_client)
+            return {
+                "tool_used": "compare_documents",
+                "content": res["summary"],
+                "similarities": res["similarities"],
+                "differences": res["differences"],
+                "citations": res["citations"],
+                "is_grounded": res["is_grounded"],
+                "steps": [
+                    plan_step,
+                    {
+                        "step": "execute",
+                        "tool": "compare_documents",
+                        "documents": [d["file_name"] for d in ranked],
+                    },
+                ],
+                "retries_used": 0,
+            }
 
     # Default / Q&A: run the bounded Plan -> Search -> Check -> Retry loop
     res = _agentic_search_and_answer(

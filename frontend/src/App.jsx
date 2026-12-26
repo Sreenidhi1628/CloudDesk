@@ -565,12 +565,17 @@ export default function App() {
                   className={`doc-row ${checked ? "selected" : ""}`}
                 >
                   <div className="doc-row-top">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleSelect(doc.id)}
-                      aria-label={`Select ${doc.file_name}`}
-                    />
+                    <label
+                      className="doc-checkbox-label"
+                      title="Optional: tick to narrow chat or compare selected documents"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleSelect(doc.id)}
+                        aria-label={`Select ${doc.file_name}`}
+                      />
+                    </label>
                     <div className="doc-info">
                       <div className="doc-name">{doc.file_name}</div>
                       <div className="doc-meta">
@@ -629,11 +634,22 @@ export default function App() {
       <main className="chat-pane">
         <header className="chat-header">
           <h2 className="pane-title">Knowledge Chat</h2>
-          <span className="scope-note">
-            {selectedIds.length > 0
-              ? `Scoped to ${selectedIds.length} selected document${selectedIds.length > 1 ? "s" : ""}`
-              : "Searching all ready documents"}
-          </span>
+          <div className="scope-bar">
+            <span className="scope-note">
+              {selectedIds.length > 0
+                ? `Narrowed to ${selectedIds.length} selected document${selectedIds.length > 1 ? "s" : ""}`
+                : "Searching all ready documents automatically"}
+            </span>
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setSelectedIds([])}
+              >
+                Clear
+              </button>
+            )}
+          </div>
         </header>
 
         <div className="messages">

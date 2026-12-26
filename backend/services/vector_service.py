@@ -220,6 +220,63 @@ class VectorStore:
 
         return matches
 
+    def search_chunks_balanced(
+        self,
+        query: str,
+        top_k: int = 8,
+        per_doc_limit: int = 2,
+        document_ids: Optional[list[str]] = None,
+        user_id: Optional[str] = None,
+    ) -> list[dict]:
+        """Search across documents while preventing one large document from crowding out others.
+
+        Over-fetches candidate chunks, keeps up to ``per_doc_limit`` best chunks per
+        document in the first pass, then fills any remaining slots up to ``top_k``
+        with the next-best chunks overall.
+        """
+        total = self.collection.count()
+        if total == 0:
+            return []
+
+        candidate_k = min(max(top_k * 4, 24), total)
+        candidates = self.search_chunks(
+            query=query,
+            top_k=candidate_k,
+            document_ids=document_ids,
+            user_id=user_id,
+        )
+        if not candidates:
+            return []
+
+        # Candidates are already ordered by distance (lowest / best first)
+        selected: list[dict] = []
+        overflow: list[dict] = []
+        per_doc_counts: dict[str, int] = {}
+
+        for chunk in candidates:
+            doc_id = chunk["document_id"]
+            count = per_doc_counts.get(doc_id, 0)
+            if count < per_doc_limit:
+                selected.append(chunk)
+                per_doc_counts[doc_id] = count + 1
+            else:
+                overflow.append(chunk)
+
+            if len(selected) >= top_k:
+                break
+
+        # Keep balanced first-pass chunks ahead of overflow so one large document
+        # never pushes other relevant documents down out of the top slots.
+        selected.sort(key=lambda c: c.get("distance", 0.0))
+        if len(selected) < top_k:
+            overflow.sort(key=lambda c: c.get("distance", 0.0))
+            for chunk in overflow:
+                selected.append(chunk)
+                if len(selected) >= top_k:
+                    break
+
+        return selected
+
     def count(self) -> int:
         """Return total number of stored chunks."""
         return self.collection.count()
