@@ -440,11 +440,10 @@ HOME_PAGE_HTML = """<!doctype html>
     </p>
     <div class="status"><span class="dot"></span>API is running</div>
     <div class="actions">
-      <a class="btn btn-primary" href="https://clouddesk-l948.onrender.com/">Open CloudDesk App</a>
-      <a class="btn btn-secondary" href="/docs">Open API Docs</a>
+      <a class="btn btn-primary" href="https://clouddesk-l948.onrender.com">Open CloudDesk App</a>
     </div>
     <div class="foot">
-      Version 1.0.0 · <a href="/api/v1/health">Health JSON</a>
+      Version 1.0.0
     </div>
   </main>
 </body>

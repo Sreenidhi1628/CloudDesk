@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   FileText,
   FileType2,
   Folder,
@@ -81,6 +83,7 @@ export default function App() {
 
   const [user, setUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
+  const [showAuth, setShowAuth] = useState(false); // false = Welcome page, true = Login/Register
   const [authMode, setAuthMode] = useState("login"); // 'login' | 'register'
   const [authForm, setAuthForm] = useState({ full_name: "", email: "", password: "" });
   const [authError, setAuthError] = useState("");
@@ -172,6 +175,9 @@ export default function App() {
   function handleLogout() {
     logoutUser();
     setUser(null);
+    setShowAuth(false);
+    setAuthMode("login");
+    setAuthError("");
     setFolders([]);
     setDocuments([]);
     setMessages([]);
@@ -404,6 +410,46 @@ export default function App() {
   }
 
   /* =====================================================================
+     WELCOME PAGE (before login)
+     ===================================================================== */
+  if (!user && !showAuth) {
+    return (
+      <div className="welcome-page">
+        <button
+          type="button"
+          className="btn-ghost auth-theme-btn"
+          onClick={toggleTheme}
+          aria-label="Toggle colour theme"
+        >
+          {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
+          {theme === "light" ? "Dark" : "Light"}
+        </button>
+
+        <main className="welcome-card">
+          <div className="welcome-card-mark">C</div>
+          <h1>CloudDesk</h1>
+          <p>
+            Agentic RAG document management and knowledge discovery platform for
+            PDF and DOCX files, with verified page and section citations.
+          </p>
+          <button
+            type="button"
+            className="btn-primary welcome-cta"
+            onClick={() => {
+              setAuthMode("login");
+              setAuthError("");
+              setShowAuth(true);
+            }}
+          >
+            Get Started
+            <ArrowRight size={16} />
+          </button>
+        </main>
+      </div>
+    );
+  }
+
+  /* =====================================================================
      SPLIT-SCREEN LOGIN / REGISTER
      ===================================================================== */
   if (!user) {
@@ -471,6 +517,18 @@ export default function App() {
         </section>
 
         <section className="auth-form-side">
+          <button
+            type="button"
+            className="btn-ghost auth-back-btn"
+            onClick={() => {
+              setAuthError("");
+              setShowAuth(false);
+            }}
+          >
+            <ArrowLeft size={15} />
+            Back
+          </button>
+
           <button
             type="button"
             className="btn-ghost auth-theme-btn"
