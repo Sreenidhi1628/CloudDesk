@@ -13,8 +13,9 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from services import cloudinary_service
@@ -70,10 +71,33 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+OPENAPI_TAGS = [
+    {"name": "Health", "description": "Service status and dependency health checks."},
+    {"name": "Auth", "description": "Account registration, JWT login, and current user profile."},
+    {"name": "Folders", "description": "Create, list, rename, move, and delete private folders."},
+    {"name": "Documents", "description": "Upload PDF/DOCX files to Cloudinary, index in ChromaDB, list, inspect, download, and delete."},
+    {"name": "Chat", "description": "Direct grounded Q&A across all ready documents with verified citations."},
+    {"name": "Agent", "description": "Agentic Plan → Search → Check → Retry loop with automatic multi-document balancing."},
+    {"name": "AI Tools", "description": "Summarise, extract structured key information, compare documents, and view saved insights."},
+    {"name": "Chat Sessions", "description": "Manage saved chat conversation sessions."},
+]
+
+API_DESCRIPTION = """
+**CloudDesk** is an agentic RAG-based document management and knowledge discovery API.
+
+- **Strict Grounding:** Answers come only from the logged-in user’s uploaded PDF and DOCX documents with verified page or section citations.
+- **Per-User Isolation:** Every PostgreSQL query and ChromaDB vector search is scoped to the authenticated user.
+- **Authentication:** Call `POST /api/v1/auth/login` to receive a JWT token, then click **Authorize** and paste it as your Bearer token.
+
+[Open CloudDesk App](https://clouddesk-l948.onrender.com/) · [Health Check](/api/v1/health)
+""".strip()
+
 app = FastAPI(
     title="CloudDesk API",
     version="1.0.0",
-    description="Agentic RAG document management platform with Auth, PostgreSQL, Cloudinary, ChromaDB, and Gemini.",
+    description=API_DESCRIPTION,
+    openapi_tags=OPENAPI_TAGS,
+    swagger_ui_parameters={"docExpansion": "list", "defaultModelsExpandDepth": 1},
     lifespan=lifespan,
 )
 
@@ -150,76 +174,289 @@ def get_current_user(
 # Request Schemas
 # ---------------------------------------------------------------------------
 class RegisterRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "full_name": "Aarav Sharma",
+                "email": "aarav@example.com",
+                "password": "StrongPassword123!",
+            }
+        }
+    )
     full_name: str = Field(..., min_length=1, max_length=120)
     email: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=6, max_length=128)
 
 
 class LoginRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "email": "aarav@example.com",
+                "password": "StrongPassword123!",
+            }
+        }
+    )
     email: str
     password: str
 
 
 class FolderCreate(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"name": "Research Papers", "parent_id": None}}
+    )
     name: str = Field(..., min_length=1, max_length=120)
     parent_id: Optional[str] = None
 
 
 class FolderUpdate(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"name": "Semester 6 Papers", "parent_id": None}}
+    )
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     parent_id: Optional[str] = None
 
 
 class DocumentUpdate(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"file_name": "final_proposal.pdf", "folder_id": None}}
+    )
     file_name: Optional[str] = Field(default=None, min_length=1, max_length=255)
     folder_id: Optional[str] = None
 
 
 class ChatRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "question": "What deadlines are mentioned across my documents?",
+                "document_ids": None,
+                "top_k": 8,
+            }
+        }
+    )
     question: str = Field(..., min_length=1, max_length=2000)
     document_ids: Optional[list[str]] = None
     top_k: int = Field(default=8, ge=1, le=20)
 
 
 class AgentChatRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "question": "Compare the refund policies across my documents.",
+                "document_ids": None,
+                "max_retries": 2,
+            }
+        }
+    )
     question: str = Field(..., min_length=1, max_length=2000)
     document_ids: Optional[list[str]] = None
     max_retries: int = Field(default=MAX_SEARCH_RETRIES, ge=0, le=3)
 
 
 class SummarizeRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"document_id": "00000000-0000-0000-0000-000000000000", "style": "brief"}
+        }
+    )
     document_id: str
     style: str = Field(default="brief", pattern="^(brief|detailed)$")
 
 
 class ExtractRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "document_id": "00000000-0000-0000-0000-000000000000",
+                "focus": "dates, deadlines, amounts, action items",
+            }
+        }
+    )
     document_id: str
     focus: Optional[str] = None
 
 
 class CompareRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "document_ids": [
+                    "00000000-0000-0000-0000-000000000001",
+                    "00000000-0000-0000-0000-000000000002",
+                ],
+                "focus": "payment terms and cancellation notice",
+            }
+        }
+    )
     document_ids: list[str] = Field(..., min_length=2, max_length=5)
     focus: Optional[str] = None
 
 
 class ChatSessionCreate(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"title": "Project Proposal Q&A"}}
+    )
     title: str = Field(default="New Chat", min_length=1, max_length=160)
 
 
 # ---------------------------------------------------------------------------
 # Health & Root
 # ---------------------------------------------------------------------------
-@app.get("/", tags=["Health"])
-def root() -> dict:
-    return {
-        "name": "CloudDesk API",
-        "status": "running",
-        "health": "/api/v1/health",
-        "docs": "/docs",
+HOME_PAGE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CloudDesk API</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      background:
+        radial-gradient(circle at 12% 18%, rgba(79, 70, 229, 0.14), transparent 42%),
+        radial-gradient(circle at 88% 82%, rgba(124, 58, 237, 0.14), transparent 42%),
+        #f4f3fb;
+      color: #171526;
+      -webkit-font-smoothing: antialiased;
     }
+    .card {
+      width: 100%;
+      max-width: 520px;
+      background: #ffffff;
+      border: 1px solid #e5e3f1;
+      border-radius: 18px;
+      padding: 36px;
+      box-shadow: 0 12px 36px rgba(23, 21, 38, 0.08), 0 2px 8px rgba(79, 70, 229, 0.06);
+      text-align: center;
+    }
+    .mark {
+      width: 52px;
+      height: 52px;
+      margin: 0 auto 16px;
+      border-radius: 14px;
+      background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+      color: #fff;
+      font-weight: 800;
+      font-size: 24px;
+      display: grid;
+      place-items: center;
+      box-shadow: 0 8px 20px rgba(79, 70, 229, 0.3);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+    .desc {
+      margin: 0 auto 20px;
+      max-width: 420px;
+      font-size: 15px;
+      line-height: 1.6;
+      color: #52506b;
+    }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: #ecfdf3;
+      border: 1px solid #bbf7d0;
+      color: #15803d;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 26px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #22c55e;
+      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
+    }
+    .actions {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 11px 20px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: transform 140ms ease, box-shadow 140ms ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary {
+      background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+      color: #ffffff;
+      box-shadow: 0 6px 18px rgba(79, 70, 229, 0.28);
+    }
+    .btn-secondary {
+      background: #f8f7fd;
+      color: #3730a3;
+      border: 1px solid #d7d3ee;
+    }
+    .foot {
+      margin-top: 22px;
+      font-size: 12.5px;
+      color: #7b7996;
+    }
+    .foot a {
+      color: #4f46e5;
+      text-decoration: none;
+      font-weight: 500;
+    }
+    @media (max-width: 480px) {
+      .card { padding: 28px 20px; }
+      .btn { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="mark">C</div>
+    <h1>CloudDesk</h1>
+    <p class="desc">
+      Agentic RAG document management and knowledge discovery platform for PDF
+      and DOCX files, with verified page and section citations.
+    </p>
+    <div class="status"><span class="dot"></span>API is running</div>
+    <div class="actions">
+      <a class="btn btn-primary" href="https://clouddesk-l948.onrender.com/">Open CloudDesk App</a>
+      <a class="btn btn-secondary" href="/docs">Open API Docs</a>
+    </div>
+    <div class="foot">
+      Version 1.0.0 · <a href="/api/v1/health">Health JSON</a>
+    </div>
+  </main>
+</body>
+</html>"""
 
 
-@app.get("/api/v1/health", tags=["Health"])
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+def root() -> str:
+    return HOME_PAGE_HTML
+
+
+@app.get("/api/v1/health", tags=["Health"], summary="Check API, database, Cloudinary, and ChromaDB health")
 def health_check() -> dict:
     db_ok = check_db_connection()
     return {
@@ -233,7 +470,7 @@ def health_check() -> dict:
 # ---------------------------------------------------------------------------
 # Authentication
 # ---------------------------------------------------------------------------
-@app.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED, tags=["Auth"])
+@app.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED, tags=["Auth"], summary="Register a new user account")
 def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> dict:
     email = payload.email.strip().lower()
     if db.query(User).filter(User.email == email).first():
@@ -254,7 +491,7 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> dict:
     return _user_dict(user)
 
 
-@app.post("/api/v1/auth/login", tags=["Auth"])
+@app.post("/api/v1/auth/login", tags=["Auth"], summary="Log in and receive a JWT access token")
 def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict:
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
@@ -272,7 +509,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict:
     }
 
 
-@app.get("/api/v1/auth/me", tags=["Auth"])
+@app.get("/api/v1/auth/me", tags=["Auth"], summary="Get the current logged-in user profile")
 def me(current_user: User = Depends(get_current_user)) -> dict:
     return _user_dict(current_user)
 
@@ -280,7 +517,7 @@ def me(current_user: User = Depends(get_current_user)) -> dict:
 # ---------------------------------------------------------------------------
 # Folders
 # ---------------------------------------------------------------------------
-@app.get("/api/v1/folders", tags=["Folders"])
+@app.get("/api/v1/folders", tags=["Folders"], summary="List all folders for the current user")
 def list_folders(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -309,7 +546,7 @@ def list_folders(
     ]
 
 
-@app.post("/api/v1/folders", status_code=status.HTTP_201_CREATED, tags=["Folders"])
+@app.post("/api/v1/folders", status_code=status.HTTP_201_CREATED, tags=["Folders"], summary="Create a new folder")
 def create_folder(
     payload: FolderCreate,
     current_user: User = Depends(get_current_user),
@@ -341,7 +578,7 @@ def create_folder(
     }
 
 
-@app.patch("/api/v1/folders/{folder_id}", tags=["Folders"])
+@app.patch("/api/v1/folders/{folder_id}", tags=["Folders"], summary="Rename or move a folder")
 def update_folder(
     folder_id: str,
     payload: FolderUpdate,
@@ -377,7 +614,7 @@ def update_folder(
     }
 
 
-@app.delete("/api/v1/folders/{folder_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Folders"])
+@app.delete("/api/v1/folders/{folder_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Folders"], summary="Delete a folder")
 def delete_folder(
     folder_id: str,
     current_user: User = Depends(get_current_user),
@@ -397,7 +634,7 @@ def delete_folder(
 # ---------------------------------------------------------------------------
 # Documents
 # ---------------------------------------------------------------------------
-@app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED, tags=["Documents"])
+@app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED, tags=["Documents"], summary="Upload a PDF or DOCX (max 10 MB) and index chunks")
 async def upload_document(
     file: UploadFile = File(...),
     folder_id: Optional[str] = Query(default=None),
@@ -536,7 +773,7 @@ async def upload_document(
     return _doc_dict(doc)
 
 
-@app.get("/api/v1/documents", tags=["Documents"])
+@app.get("/api/v1/documents", tags=["Documents"], summary="List and filter the current user’s documents")
 def list_documents(
     folder_id: Optional[str] = Query(default=None),
     file_type: Optional[str] = Query(default=None),
@@ -568,7 +805,7 @@ def list_documents(
     return [_doc_dict(d) for d in docs]
 
 
-@app.get("/api/v1/documents/{document_id}", tags=["Documents"])
+@app.get("/api/v1/documents/{document_id}", tags=["Documents"], summary="Get metadata for one document")
 def get_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
@@ -584,7 +821,7 @@ def get_document(
     return _doc_dict(doc)
 
 
-@app.patch("/api/v1/documents/{document_id}", tags=["Documents"])
+@app.patch("/api/v1/documents/{document_id}", tags=["Documents"], summary="Rename or move a document between folders")
 def update_document(
     document_id: str,
     payload: DocumentUpdate,
@@ -615,7 +852,7 @@ def update_document(
     return _doc_dict(doc)
 
 
-@app.get("/api/v1/documents/{document_id}/download", tags=["Documents"])
+@app.get("/api/v1/documents/{document_id}/download", tags=["Documents"], summary="Get the Cloudinary download URL for a document")
 def download_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
@@ -631,7 +868,7 @@ def download_document(
     return {"file_name": doc.file_name, "download_url": doc.cloudinary_url}
 
 
-@app.get("/api/v1/documents/{document_id}/chunks", tags=["Documents"])
+@app.get("/api/v1/documents/{document_id}/chunks", tags=["Documents"], summary="Inspect indexed ChromaDB chunks for a document")
 def get_document_chunks(
     document_id: str,
     current_user: User = Depends(get_current_user),
@@ -647,7 +884,7 @@ def get_document_chunks(
     return vector_store.get_document_chunks(document_id, user_id=current_user.id)
 
 
-@app.delete("/api/v1/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Documents"])
+@app.delete("/api/v1/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Documents"], summary="Delete a document from DB, Cloudinary, and ChromaDB")
 def delete_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
@@ -670,7 +907,7 @@ def delete_document(
 # ---------------------------------------------------------------------------
 # Chat, Agentic RAG & Knowledge Discovery
 # ---------------------------------------------------------------------------
-@app.post("/api/v1/chat", tags=["Chat"])
+@app.post("/api/v1/chat", tags=["Chat"], summary="Ask a grounded question across all ready documents")
 def chat_with_documents(
     payload: ChatRequest,
     current_user: User = Depends(get_current_user),
@@ -690,7 +927,7 @@ def chat_with_documents(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Chat failed: {exc}") from exc
 
 
-@app.post("/api/v1/agent/chat", tags=["Agent"])
+@app.post("/api/v1/agent/chat", tags=["Agent"], summary="Run the agentic Plan → Search → Check → Retry workflow")
 def agent_chat(
     payload: AgentChatRequest,
     current_user: User = Depends(get_current_user),
@@ -718,7 +955,7 @@ def agent_chat(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Agent failed: {exc}") from exc
 
 
-@app.post("/api/v1/ai/summarize", tags=["AI Tools"])
+@app.post("/api/v1/ai/summarize", tags=["AI Tools"], summary="Generate a brief or detailed summary of a document")
 def ai_summarize(
     payload: SummarizeRequest,
     current_user: User = Depends(get_current_user),
@@ -745,7 +982,7 @@ def ai_summarize(
     return {"insight_id": insight.id, **res}
 
 
-@app.post("/api/v1/ai/extract", tags=["AI Tools"])
+@app.post("/api/v1/ai/extract", tags=["AI Tools"], summary="Extract structured key facts with citations")
 def ai_extract(
     payload: ExtractRequest,
     current_user: User = Depends(get_current_user),
@@ -772,7 +1009,7 @@ def ai_extract(
     return {"insight_id": insight.id, **res}
 
 
-@app.post("/api/v1/ai/compare", tags=["AI Tools"])
+@app.post("/api/v1/ai/compare", tags=["AI Tools"], summary="Compare 2 to 5 documents side by side")
 def ai_compare(
     payload: CompareRequest,
     current_user: User = Depends(get_current_user),
@@ -802,7 +1039,7 @@ def ai_compare(
     return {"insight_id": insight.id, **res}
 
 
-@app.get("/api/v1/insights", tags=["AI Tools"])
+@app.get("/api/v1/insights", tags=["AI Tools"], summary="List saved summaries, extractions, and comparisons")
 def list_insights(
     insight_type: Optional[str] = Query(default=None),
     current_user: User = Depends(get_current_user),
@@ -828,7 +1065,7 @@ def list_insights(
 # ---------------------------------------------------------------------------
 # Chat Sessions (stored in PostgreSQL)
 # ---------------------------------------------------------------------------
-@app.post("/api/v1/chat/sessions", status_code=status.HTTP_201_CREATED, tags=["Chat Sessions"])
+@app.post("/api/v1/chat/sessions", status_code=status.HTTP_201_CREATED, tags=["Chat Sessions"], summary="Create a new chat session")
 def create_chat_session(
     payload: ChatSessionCreate,
     current_user: User = Depends(get_current_user),
@@ -845,7 +1082,7 @@ def create_chat_session(
     }
 
 
-@app.get("/api/v1/chat/sessions", tags=["Chat Sessions"])
+@app.get("/api/v1/chat/sessions", tags=["Chat Sessions"], summary="List chat sessions for the current user")
 def list_chat_sessions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -867,7 +1104,7 @@ def list_chat_sessions(
     ]
 
 
-@app.delete("/api/v1/chat/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Chat Sessions"])
+@app.delete("/api/v1/chat/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Chat Sessions"], summary="Delete a chat session")
 def delete_chat_session(
     session_id: str,
     current_user: User = Depends(get_current_user),
