@@ -1,17 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   FileText,
+  FileType2,
   Folder,
   FolderPlus,
   GitCompare,
   Layers,
   ListChecks,
   LogOut,
+  Menu,
+  MessageSquareText,
+  Moon,
   Search,
   Send,
+  ShieldCheck,
   Sparkles,
+  Sun,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import {
   askAgent,
@@ -31,6 +38,27 @@ import {
   uploadDocument,
 } from "./api";
 
+const THEME_KEY = "clouddesk_theme";
+
+const SAMPLE_QUESTIONS = [
+  {
+    label: "Key deadlines",
+    prompt: "What important dates or deadlines are mentioned across my documents?",
+  },
+  {
+    label: "Compare policies",
+    prompt: "Compare the key differences between my documents.",
+  },
+  {
+    label: "Main points",
+    prompt: "Summarise the main points from my uploaded files.",
+  },
+  {
+    label: "Extract amounts",
+    prompt: "Extract all prices, fees, or amounts mentioned in my documents.",
+  },
+];
+
 function formatBytes(bytes) {
   if (!bytes) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -38,7 +66,19 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function getInitials(name) {
+  if (!name) return "U";
+  const parts = name.trim().split(/\s+/);
+  return parts
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || "")
+    .join("");
+}
+
 export default function App() {
+  const [theme, setTheme] = useState(() => localStorage.getItem(THEME_KEY) || "light");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
   const [user, setUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [authMode, setAuthMode] = useState("login"); // 'login' | 'register'
@@ -54,15 +94,22 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [selectedIds, setSelectedIds] = useState([]);
   const [uploading, setUploading] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
 
   const [messages, setMessages] = useState([]);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
   const [openTraceIdx, setOpenTraceIdx] = useState({});
+  const [activeCitation, setActiveCitation] = useState({}); // { msgIdx: citIdx }
   const [error, setError] = useState("");
 
   const fileInputRef = useRef(null);
   const messagesEndRef = useRef(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
 
   useEffect(() => {
     if (!getStoredToken()) {
@@ -93,6 +140,14 @@ export default function App() {
     );
   }, [user, refreshFolders, refreshDocuments]);
 
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, busy]);
+
+  function toggleTheme() {
+    setTheme((prev) => (prev === "light" ? "dark" : "light"));
+  }
+
   async function handleAuthSubmit(e) {
     e.preventDefault();
     setAuthError("");
@@ -122,11 +177,8 @@ export default function App() {
     setMessages([]);
     setSelectedIds([]);
     setError("");
+    setMobileMenuOpen(false);
   }
-
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, busy]);
 
   async function handleCreateFolder(e) {
     e.preventDefault();
@@ -154,21 +206,43 @@ export default function App() {
     }
   }
 
-  async function handleUploadChange(e) {
-    const file = e.target.files?.[0];
+  async function uploadSingleFile(file) {
     if (!file) return;
     setError("");
     setUploading(true);
     try {
-      const targetFolder = activeFolder === "all" || activeFolder === "root" ? null : activeFolder;
+      const targetFolder =
+        activeFolder === "all" || activeFolder === "root" ? null : activeFolder;
       await uploadDocument(file, targetFolder);
       await Promise.all([refreshFolders(), refreshDocuments()]);
     } catch (err) {
       setError(err.message);
     } finally {
       setUploading(false);
-      e.target.value = "";
     }
+  }
+
+  async function handleUploadChange(e) {
+    const file = e.target.files?.[0];
+    await uploadSingleFile(file);
+    e.target.value = "";
+  }
+
+  function handleDragOver(e) {
+    e.preventDefault();
+    if (!isDragging) setIsDragging(true);
+  }
+
+  function handleDragLeave(e) {
+    e.preventDefault();
+    setIsDragging(false);
+  }
+
+  async function handleDrop(e) {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) await uploadSingleFile(file);
   }
 
   async function handleDeleteDoc(docId) {
@@ -188,9 +262,8 @@ export default function App() {
     );
   }
 
-  async function handleAsk(e) {
-    e.preventDefault();
-    const prompt = question.trim();
+  async function submitQuestion(promptText) {
+    const prompt = promptText.trim();
     if (!prompt || busy) return;
     setError("");
     setQuestion("");
@@ -207,6 +280,9 @@ export default function App() {
           is_grounded: res.is_grounded,
           citations: res.citations || [],
           key_points: res.key_points || [],
+          items: res.items || [],
+          similarities: res.similarities || [],
+          differences: res.differences || [],
           steps: res.steps || [],
           retries_used: res.retries_used || 0,
         },
@@ -216,6 +292,11 @@ export default function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function handleAsk(e) {
+    e.preventDefault();
+    submitQuestion(question);
   }
 
   async function handleSummarize(doc) {
@@ -302,120 +383,224 @@ export default function App() {
     }
   }
 
-  if (authChecking) {
-    return (
-      <div className="auth-screen">
-        <span style={{ color: "var(--ink-muted)", fontSize: 14 }}>Loading CloudDesk…</span>
-      </div>
-    );
+  function selectFolder(folderKey) {
+    setActiveFolder(folderKey);
+    setMobileMenuOpen(false);
   }
 
-  if (!user) {
+  if (authChecking) {
     return (
-      <div className="auth-screen">
-        <div className="auth-card">
-          <div className="brand">
-            <div className="brand-mark">C</div>
-            <span className="brand-name">CloudDesk</span>
+      <div className="auth-form-side" style={{ minHeight: "100dvh" }}>
+        <div className="typing-indicator">
+          <div className="typing-dots">
+            <span />
+            <span />
+            <span />
           </div>
-          <h1>{authMode === "login" ? "Sign in to your workspace" : "Create your account"}</h1>
-          <p className="auth-sub">
-            Your documents, folders, and chat history stay private to your account.
-          </p>
-
-          {authError && (
-            <div className="banner-error" style={{ margin: 0 }} role="alert">
-              <span>{authError}</span>
-            </div>
-          )}
-
-          <form className="auth-form" onSubmit={handleAuthSubmit}>
-            {authMode === "register" && (
-              <div className="auth-field">
-                <label htmlFor="full-name">Full name</label>
-                <input
-                  id="full-name"
-                  type="text"
-                  required
-                  value={authForm.full_name}
-                  onChange={(e) => setAuthForm((f) => ({ ...f, full_name: e.target.value }))}
-                  placeholder="Aarav Sharma"
-                />
-              </div>
-            )}
-            <div className="auth-field">
-              <label htmlFor="email">Email</label>
-              <input
-                id="email"
-                type="email"
-                required
-                value={authForm.email}
-                onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
-                placeholder="you@example.com"
-              />
-            </div>
-            <div className="auth-field">
-              <label htmlFor="password">Password</label>
-              <input
-                id="password"
-                type="password"
-                required
-                minLength={6}
-                value={authForm.password}
-                onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
-                placeholder="At least 6 characters"
-              />
-            </div>
-            <button className="btn-primary" type="submit" disabled={authSubmitting}>
-              {authSubmitting
-                ? "Please wait…"
-                : authMode === "login"
-                ? "Sign in"
-                : "Create account"}
-            </button>
-          </form>
-
-          <div className="auth-switch">
-            {authMode === "login" ? (
-              <>
-                New to CloudDesk?{" "}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode("register");
-                    setAuthError("");
-                  }}
-                >
-                  Create an account
-                </button>
-              </>
-            ) : (
-              <>
-                Already have an account?{" "}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode("login");
-                    setAuthError("");
-                  }}
-                >
-                  Sign in
-                </button>
-              </>
-            )}
-          </div>
+          <span>Loading CloudDesk…</span>
         </div>
       </div>
     );
   }
 
+  /* =====================================================================
+     SPLIT-SCREEN LOGIN / REGISTER
+     ===================================================================== */
+  if (!user) {
+    return (
+      <div className="auth-screen">
+        <section className="auth-hero">
+          <div className="auth-brand">
+            <div className="brand-mark">C</div>
+            <span className="brand-name">CloudDesk</span>
+          </div>
+
+          <div className="auth-hero-inner">
+            <h2>Your documents, answered with proof.</h2>
+            <p className="auth-hero-lead">
+              Organise PDF and Word files into folders and let CloudDesk search,
+              summarise, extract, and compare across your entire library—always
+              citing the exact page or section.
+            </p>
+
+            <div className="auth-features">
+              <div className="auth-feature-item">
+                <div className="auth-feature-icon">
+                  <ShieldCheck size={18} />
+                </div>
+                <div>
+                  <div className="auth-feature-title">Grounded & verified citations</div>
+                  <div className="auth-feature-desc">
+                    Answers come strictly from your uploaded files with file name
+                    and page or section tags.
+                  </div>
+                </div>
+              </div>
+
+              <div className="auth-feature-item">
+                <div className="auth-feature-icon">
+                  <MessageSquareText size={18} />
+                </div>
+                <div>
+                  <div className="auth-feature-title">Multi-document agentic search</div>
+                  <div className="auth-feature-desc">
+                    Searches all ready documents automatically, combines facts,
+                    and highlights disagreements.
+                  </div>
+                </div>
+              </div>
+
+              <div className="auth-feature-item">
+                <div className="auth-feature-icon">
+                  <GitCompare size={18} />
+                </div>
+                <div>
+                  <div className="auth-feature-title">Summarise, extract & compare</div>
+                  <div className="auth-feature-desc">
+                    Turn dense reports and contracts into structured key points
+                    and side-by-side comparisons in seconds.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="auth-hero-foot">
+            Private per-account workspace · PDF & DOCX · Powered by Gemini & ChromaDB
+          </div>
+        </section>
+
+        <section className="auth-form-side">
+          <button
+            type="button"
+            className="btn-ghost auth-theme-btn"
+            onClick={toggleTheme}
+            aria-label="Toggle colour theme"
+          >
+            {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
+            {theme === "light" ? "Dark" : "Light"}
+          </button>
+
+          <div className="auth-card">
+            <h1>{authMode === "login" ? "Welcome back" : "Create your account"}</h1>
+            <p className="auth-sub">
+              {authMode === "login"
+                ? "Sign in to access your private folders and document chat."
+                : "Start organising and chatting with your documents privately."}
+            </p>
+
+            {authError && (
+              <div className="banner-error" style={{ margin: 0 }} role="alert">
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <form className="auth-form" onSubmit={handleAuthSubmit}>
+              {authMode === "register" && (
+                <div className="auth-field">
+                  <label htmlFor="full-name">Full name</label>
+                  <input
+                    id="full-name"
+                    type="text"
+                    required
+                    value={authForm.full_name}
+                    onChange={(e) => setAuthForm((f) => ({ ...f, full_name: e.target.value }))}
+                    placeholder="Aarav Sharma"
+                  />
+                </div>
+              )}
+              <div className="auth-field">
+                <label htmlFor="email">Email address</label>
+                <input
+                  id="email"
+                  type="email"
+                  required
+                  value={authForm.email}
+                  onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
+                  placeholder="you@example.com"
+                />
+              </div>
+              <div className="auth-field">
+                <label htmlFor="password">Password</label>
+                <input
+                  id="password"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={authForm.password}
+                  onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
+                  placeholder="At least 6 characters"
+                />
+              </div>
+              <button className="btn-primary" type="submit" disabled={authSubmitting}>
+                {authSubmitting
+                  ? "Please wait…"
+                  : authMode === "login"
+                  ? "Sign in"
+                  : "Create account"}
+              </button>
+            </form>
+
+            <div className="auth-switch">
+              {authMode === "login" ? (
+                <>
+                  New to CloudDesk?{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("register");
+                      setAuthError("");
+                    }}
+                  >
+                    Create an account
+                  </button>
+                </>
+              ) : (
+                <>
+                  Already have an account?{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("login");
+                      setAuthError("");
+                    }}
+                  >
+                    Sign in
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  /* =====================================================================
+     MAIN WORKSPACE
+     ===================================================================== */
   return (
     <div className="app-shell">
-      {/* Sidebar: Folders */}
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">C</div>
-          <span className="brand-name">CloudDesk</span>
+      <div
+        className={`sidebar-backdrop ${mobileMenuOpen ? "open" : ""}`}
+        onClick={() => setMobileMenuOpen(false)}
+      />
+
+      {/* Dark Sidebar */}
+      <aside className={`sidebar ${mobileMenuOpen ? "open" : ""}`}>
+        <div className="brand" style={{ justifyContent: "space-between" }}>
+          <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div className="brand-mark">C</div>
+            <span className="brand-name">CloudDesk</span>
+          </span>
+          <button
+            type="button"
+            className="sidebar-icon-btn mobile-menu-btn"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close menu"
+          >
+            <X size={16} />
+          </button>
         </div>
 
         <div>
@@ -423,7 +608,7 @@ export default function App() {
           <div className="folder-list">
             <button
               className={`folder-item ${activeFolder === "all" ? "active" : ""}`}
-              onClick={() => setActiveFolder("all")}
+              onClick={() => selectFolder("all")}
             >
               <span className="folder-item-left">
                 <Layers size={15} />
@@ -432,7 +617,7 @@ export default function App() {
             </button>
             <button
               className={`folder-item ${activeFolder === "root" ? "active" : ""}`}
-              onClick={() => setActiveFolder("root")}
+              onClick={() => selectFolder("root")}
             >
               <span className="folder-item-left">
                 <Folder size={15} />
@@ -451,9 +636,9 @@ export default function App() {
                 role="button"
                 tabIndex={0}
                 className={`folder-item ${activeFolder === folder.id ? "active" : ""}`}
-                onClick={() => setActiveFolder(folder.id)}
+                onClick={() => selectFolder(folder.id)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") setActiveFolder(folder.id);
+                  if (e.key === "Enter" || e.key === " ") selectFolder(folder.id);
                 }}
               >
                 <span className="folder-item-left">
@@ -481,31 +666,64 @@ export default function App() {
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
             />
-            <button className="btn-ghost" type="submit" aria-label="Create folder">
+            <button
+              className="sidebar-icon-btn"
+              type="submit"
+              aria-label="Create folder"
+              title="Create folder"
+            >
               <FolderPlus size={15} />
             </button>
           </form>
         </div>
 
         <div className="sidebar-footer">
-          <span className="user-label" title={user.email}>
-            {user.full_name}
-          </span>
-          <button
-            className="btn-ghost"
-            onClick={handleLogout}
-            aria-label="Sign out"
-            title="Sign out"
-          >
-            <LogOut size={13} />
-          </button>
+          <div className="profile-card">
+            <div className="avatar">{getInitials(user.full_name)}</div>
+            <div className="profile-meta">
+              <div className="profile-name">{user.full_name}</div>
+              <div className="profile-email" title={user.email}>
+                {user.email}
+              </div>
+            </div>
+          </div>
+          <div className="sidebar-footer-actions">
+            <button
+              type="button"
+              className="sidebar-icon-btn"
+              onClick={toggleTheme}
+              aria-label="Toggle theme"
+            >
+              {theme === "light" ? <Moon size={13} /> : <Sun size={13} />}
+              {theme === "light" ? "Dark" : "Light"}
+            </button>
+            <button
+              type="button"
+              className="sidebar-icon-btn"
+              onClick={handleLogout}
+              aria-label="Sign out"
+            >
+              <LogOut size={13} />
+              Sign out
+            </button>
+          </div>
         </div>
       </aside>
 
-      {/* Middle pane: Documents */}
+      {/* Documents Pane */}
       <section className="docs-pane">
         <div className="pane-header">
-          <h1 className="pane-title">Documents</h1>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="btn-ghost mobile-menu-btn"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open folders menu"
+            >
+              <Menu size={16} />
+            </button>
+            <h1 className="pane-title">Documents</h1>
+          </div>
           <input
             ref={fileInputRef}
             type="file"
@@ -524,6 +742,33 @@ export default function App() {
         </div>
 
         <div className="docs-toolbar">
+          <div
+            className={`dropzone ${isDragging ? "dragging" : ""}`}
+            role="button"
+            tabIndex={0}
+            onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") fileInputRef.current?.click();
+            }}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+          >
+            <div className="dropzone-icon">
+              <Upload size={16} />
+            </div>
+            <div className="dropzone-text">
+              <strong>
+                {uploading
+                  ? "Uploading & indexing…"
+                  : isDragging
+                  ? "Drop your file here"
+                  : "Drag & drop PDF or DOCX"}
+              </strong>
+              <span>or click to browse · max 10 MB</span>
+            </div>
+          </div>
+
           <div className="search-box">
             <Search size={14} />
             <input
@@ -533,8 +778,9 @@ export default function App() {
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
+
           {selectedIds.length >= 2 && (
-            <button className="btn-ghost" disabled={busy} onClick={handleCompare}>
+            <button className="btn-primary" disabled={busy} onClick={handleCompare}>
               <GitCompare size={14} />
               Compare {selectedIds.length} selected
             </button>
@@ -544,25 +790,26 @@ export default function App() {
         {error && (
           <div className="banner-error" role="alert">
             <span>{error}</span>
-            <button className="btn-danger-icon" onClick={() => setError("")}>
-              ×
+            <button className="btn-danger-icon" onClick={() => setError("")} aria-label="Dismiss error">
+              <X size={14} />
             </button>
           </div>
         )}
 
         <div className="doc-list">
           {documents.length === 0 ? (
-            <div className="empty-state" style={{ padding: "32px 12px" }}>
-              <FileText size={24} />
+            <div className="empty-state">
+              <FileText size={26} />
               <span>Upload a PDF or DOCX file to start asking questions.</span>
             </div>
           ) : (
             documents.map((doc) => {
               const checked = selectedIds.includes(doc.id);
+              const isPdf = doc.file_type === "pdf";
               return (
                 <article
                   key={doc.id}
-                  className={`doc-row ${checked ? "selected" : ""}`}
+                  className={`doc-card ${checked ? "selected" : ""}`}
                 >
                   <div className="doc-row-top">
                     <label
@@ -576,6 +823,14 @@ export default function App() {
                         aria-label={`Select ${doc.file_name}`}
                       />
                     </label>
+                    <div
+                      className={`file-badge-icon ${
+                        isPdf ? "file-badge-pdf" : "file-badge-docx"
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {isPdf ? <FileText size={18} /> : <FileType2 size={18} />}
+                    </div>
                     <div className="doc-info">
                       <div className="doc-name">{doc.file_name}</div>
                       <div className="doc-meta">
@@ -630,15 +885,17 @@ export default function App() {
         </div>
       </section>
 
-      {/* Main pane: Grounded Chat */}
+      {/* Main Chat Pane */}
       <main className="chat-pane">
         <header className="chat-header">
-          <h2 className="pane-title">Knowledge Chat</h2>
+          <div className="chat-header-left">
+            <h2 className="pane-title">Knowledge Chat</h2>
+          </div>
           <div className="scope-bar">
-            <span className="scope-note">
+            <span className="scope-pill">
               {selectedIds.length > 0
-                ? `Narrowed to ${selectedIds.length} selected document${selectedIds.length > 1 ? "s" : ""}`
-                : "Searching all ready documents automatically"}
+                ? `Narrowed to ${selectedIds.length} doc${selectedIds.length > 1 ? "s" : ""}`
+                : "Searching all ready docs"}
             </span>
             {selectedIds.length > 0 && (
               <button
@@ -654,13 +911,29 @@ export default function App() {
 
         <div className="messages">
           {messages.length === 0 ? (
-            <div className="empty-state">
+            <div className="welcome-screen">
+              <div className="welcome-badge">
+                <Sparkles size={24} />
+              </div>
               <h2>Ask your documents anything</h2>
               <p>
-                Every answer comes only from your uploaded PDF and DOCX files,
-                with exact page or section citations. If an answer isn’t in your
-                files, CloudDesk will say so.
+                CloudDesk searches all of your ready PDF and DOCX files
+                automatically and cites every source with its page or section.
+                Try a sample question below:
               </p>
+              <div className="sample-grid">
+                {SAMPLE_QUESTIONS.map((sample) => (
+                  <button
+                    key={sample.label}
+                    type="button"
+                    className="sample-chip"
+                    onClick={() => submitQuestion(sample.prompt)}
+                  >
+                    <span>{sample.label}</span>
+                    {sample.prompt}
+                  </button>
+                ))}
+              </div>
             </div>
           ) : (
             messages.map((msg, idx) =>
@@ -678,7 +951,9 @@ export default function App() {
                   <div className="message-meta-row">
                     {msg.tool_used && <span className="tool-tag">{msg.tool_used}</span>}
                     {msg.retries_used > 0 && (
-                      <span>{msg.retries_used} search retr{msg.retries_used > 1 ? "ies" : "y"}</span>
+                      <span>
+                        {msg.retries_used} search retr{msg.retries_used > 1 ? "ies" : "y"}
+                      </span>
                     )}
                   </div>
 
@@ -734,14 +1009,36 @@ export default function App() {
 
                   {msg.citations && msg.citations.length > 0 && (
                     <div className="citations">
-                      {msg.citations.map((c, i) => (
-                        <div key={i} className="citation-card">
-                          <div className="citation-head">
-                            {c.file_name} · {c.location}
+                      <span className="citations-label">Sources</span>
+                      <div className="citation-chips">
+                        {msg.citations.map((c, i) => {
+                          const isOpen = activeCitation[idx] === i;
+                          return (
+                            <button
+                              key={i}
+                              type="button"
+                              className={`citation-chip ${isOpen ? "active" : ""}`}
+                              onClick={() =>
+                                setActiveCitation((prev) => ({
+                                  ...prev,
+                                  [idx]: isOpen ? null : i,
+                                }))
+                              }
+                            >
+                              <FileText size={12} />
+                              <span>
+                                {c.file_name} · {c.location}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {activeCitation[idx] != null &&
+                        msg.citations[activeCitation[idx]] && (
+                          <div className="citation-snippet-box">
+                            {msg.citations[activeCitation[idx]].snippet}
                           </div>
-                          <div className="citation-snippet">{c.snippet}</div>
-                        </div>
-                      ))}
+                        )}
                     </div>
                   )}
 
@@ -767,8 +1064,15 @@ export default function App() {
             )
           )}
           {busy && (
-            <div className="message message-assistant" style={{ color: "var(--ink-muted)" }}>
-              Thinking and checking your documents…
+            <div className="message message-assistant">
+              <div className="typing-indicator">
+                <div className="typing-dots">
+                  <span />
+                  <span />
+                  <span />
+                </div>
+                <span>Searching your documents and verifying citations…</span>
+              </div>
             </div>
           )}
           <div ref={messagesEndRef} />
@@ -777,7 +1081,7 @@ export default function App() {
         <form className="chat-form" onSubmit={handleAsk}>
           <textarea
             rows={1}
-            placeholder="Ask a question about your documents…"
+            placeholder="Ask a question across your documents…"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             onKeyDown={(e) => {
@@ -787,8 +1091,12 @@ export default function App() {
               }
             }}
           />
-          <button className="btn-primary" type="submit" disabled={busy || !question.trim()}>
-            <Send size={14} />
+          <button
+            className="btn-primary"
+            type="submit"
+            disabled={busy || !question.trim()}
+          >
+            <Send size={15} />
             Send
           </button>
         </form>
