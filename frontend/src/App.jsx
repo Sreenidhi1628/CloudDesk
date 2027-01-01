@@ -12,6 +12,8 @@ import {
   LogOut,
   Menu,
   MessageSquareText,
+  Mic,
+  MicOff,
   Moon,
   Search,
   Send,
@@ -104,12 +106,28 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [voiceNote, setVoiceNote] = useState("");
   const [openTraceIdx, setOpenTraceIdx] = useState({});
   const [activeCitation, setActiveCitation] = useState({}); // { msgIdx: citIdx }
   const [error, setError] = useState("");
 
   const fileInputRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const speechBaseTextRef = useRef("");
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -278,9 +296,90 @@ export default function App() {
     );
   }
 
+  function stopListening() {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore if already stopped
+      }
+    }
+    setListening(false);
+  }
+
+  function toggleListening() {
+    if (listening) {
+      stopListening();
+      setVoiceNote("");
+      return;
+    }
+
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setVoiceNote(
+        "Voice input isn’t supported in this browser. Try Chrome or Edge."
+      );
+      return;
+    }
+
+    setVoiceNote("");
+    speechBaseTextRef.current = question.trim();
+
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.lang = "en-IN";
+      recognition.interimResults = true;
+      recognition.continuous = false;
+
+      recognition.onstart = () => {
+        setListening(true);
+        setVoiceNote("Listening (English — India)… speak your question, then review before sending.");
+      };
+
+      recognition.onresult = (event) => {
+        let spoken = "";
+        for (let i = 0; i < event.results.length; i += 1) {
+          spoken += event.results[i][0].transcript;
+        }
+        const prefix = speechBaseTextRef.current;
+        const combined = prefix ? `${prefix} ${spoken.trim()}` : spoken.trim();
+        setQuestion(combined);
+      };
+
+      recognition.onerror = (event) => {
+        setListening(false);
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          setVoiceNote(
+            "Microphone access was denied. Please allow mic permission in your browser settings."
+          );
+        } else if (event.error === "no-speech") {
+          setVoiceNote("No speech detected. Tap the mic and try again.");
+        } else if (event.error === "audio-capture") {
+          setVoiceNote("No microphone was found on this device.");
+        } else if (event.error !== "aborted") {
+          setVoiceNote("Voice input stopped unexpectedly. Please try again.");
+        }
+      };
+
+      recognition.onend = () => {
+        setListening(false);
+        setVoiceNote((prev) => (prev.startsWith("Listening") ? "" : prev));
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      setListening(false);
+      setVoiceNote("Could not start microphone. Please check browser permissions.");
+    }
+  }
+
   async function submitQuestion(promptText) {
     const prompt = promptText.trim();
     if (!prompt || busy) return;
+    if (listening) stopListening();
+    setVoiceNote("");
     setError("");
     setQuestion("");
     setMessages((prev) => [...prev, { role: "user", content: prompt }]);
@@ -1153,7 +1252,13 @@ export default function App() {
           <div ref={messagesEndRef} />
         </div>
 
-        <form className="chat-form" onSubmit={handleAsk}>
+        {voiceNote && (
+          <div className={`voice-note ${listening ? "active" : ""}`} role="status">
+            {voiceNote}
+          </div>
+        )}
+
+        <form className="chat-form" onSubmit={handleAsk} style={voiceNote ? { borderTop: "none", paddingTop: 10 } : undefined}>
           <textarea
             rows={1}
             placeholder="Ask a question across your documents…"
@@ -1166,6 +1271,16 @@ export default function App() {
               }
             }}
           />
+          <button
+            className={`mic-btn ${listening ? "listening" : ""}`}
+            type="button"
+            disabled={busy}
+            onClick={toggleListening}
+            aria-label={listening ? "Stop voice input" : "Start voice input (English, India)"}
+            title={listening ? "Stop listening" : "Speak your question (en-IN)"}
+          >
+            {listening ? <MicOff size={17} /> : <Mic size={17} />}
+          </button>
           <button
             className="btn-primary"
             type="submit"
