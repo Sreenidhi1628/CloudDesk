@@ -13,10 +13,7 @@ import hashlib
 import math
 from pathlib import Path
 import re
-from typing import Optional
-
-import chromadb
-from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
+from typing import Any, Optional
 
 COLLECTION_NAME = "clouddesk_chunks"
 DEFAULT_CHROMA_DIR = Path(__file__).resolve().parent.parent / "chroma_data"
@@ -30,7 +27,7 @@ _STOPWORDS = {
 }
 
 
-class LocalTextEmbeddingFunction(EmbeddingFunction[Documents]):
+class LocalTextEmbeddingFunction:
     """Pure-Python deterministic embedding using word + character n-gram hashing."""
 
     def __init__(self, dim: int = EMBEDDING_DIM):
@@ -72,29 +69,43 @@ class LocalTextEmbeddingFunction(EmbeddingFunction[Documents]):
             vec = [v / norm for v in vec]
         return vec
 
-    def __call__(self, input: Documents) -> Embeddings:
+    def __call__(self, input: list[str]) -> list[list[float]]:
         return [self._embed_one(doc) for doc in input]
 
 
 class VectorStore:
-    """Simple wrapper around a persistent ChromaDB collection."""
+    """Simple wrapper around a persistent ChromaDB collection (lazy-loaded)."""
 
     def __init__(
         self,
         persist_dir: Path = DEFAULT_CHROMA_DIR,
         collection_name: str = COLLECTION_NAME,
-        embedding_function: Optional[EmbeddingFunction] = None,
+        embedding_function: Optional[Any] = None,
     ):
         self.persist_dir = Path(persist_dir)
         self.persist_dir.mkdir(parents=True, exist_ok=True)
         self.collection_name = collection_name
         self.embedding_function = embedding_function or LocalTextEmbeddingFunction()
-        self.client = chromadb.PersistentClient(path=str(self.persist_dir))
-        self.collection = self.client.get_or_create_collection(
-            name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
-            embedding_function=self.embedding_function,
-        )
+        self.client = None
+        self._collection = None
+
+    @property
+    def is_initialized(self) -> bool:
+        return self._collection is not None
+
+    @property
+    def collection(self):
+        if self._collection is None:
+            # Lazy-import chromadb so server startup and login stay fast
+            import chromadb
+
+            self.client = chromadb.PersistentClient(path=str(self.persist_dir))
+            self._collection = self.client.get_or_create_collection(
+                name=self.collection_name,
+                metadata={"hnsw:space": "cosine"},
+                embedding_function=self.embedding_function,
+            )
+        return self._collection
 
     def add_chunks(self, chunks: list[dict], user_id: str = "") -> None:
         """Store chunk texts, IDs, and citation metadata in ChromaDB."""

@@ -147,10 +147,15 @@ def build_engine(database_url: str | None = None):
     if not raw_url:
         raise RuntimeError("DATABASE_URL is not configured in backend/.env.")
     url = normalize_database_url(raw_url)
-    kwargs: dict = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
-        kwargs = {"connect_args": {"check_same_thread": False}}
-    return create_engine(url, **kwargs)
+        return create_engine(url, connect_args={"check_same_thread": False})
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=5,
+        pool_recycle=300,
+    )
 
 
 _engine = None

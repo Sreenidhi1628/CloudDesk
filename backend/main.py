@@ -458,11 +458,13 @@ def root() -> str:
 @app.get("/api/v1/health", tags=["Health"], summary="Check API, database, Cloudinary, and ChromaDB health")
 def health_check() -> dict:
     db_ok = check_db_connection()
+    chroma_ready = bool(getattr(vector_store, "is_initialized", True))
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "connected" if db_ok else "unreachable",
         "cloudinary": "configured" if cloudinary_service.is_configured() else "not_configured",
-        "chromadb_chunks": vector_store.count(),
+        "chromadb": "ready" if chroma_ready else "lazy",
+        "chromadb_chunks": vector_store.count() if chroma_ready else 0,
     }
 
 

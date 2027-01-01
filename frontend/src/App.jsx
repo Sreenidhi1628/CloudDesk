@@ -38,6 +38,7 @@ import {
   registerUser,
   summarizeDoc,
   uploadDocument,
+  wakeServer,
 } from "./api";
 
 const THEME_KEY = "clouddesk_theme";
@@ -88,6 +89,7 @@ export default function App() {
   const [authForm, setAuthForm] = useState({ full_name: "", email: "", password: "" });
   const [authError, setAuthError] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authSlow, setAuthSlow] = useState(false);
 
   const [folders, setFolders] = useState([]);
   const [activeFolder, setActiveFolder] = useState("all"); // 'all' | 'root' | folderId
@@ -116,12 +118,16 @@ export default function App() {
 
   useEffect(() => {
     if (!getStoredToken()) {
+      wakeServer();
       setAuthChecking(false);
       return;
     }
     getMe()
       .then((profile) => setUser(profile))
-      .catch(() => logoutUser())
+      .catch(() => {
+        logoutUser();
+        wakeServer();
+      })
       .finally(() => setAuthChecking(false));
   }, []);
 
@@ -155,6 +161,8 @@ export default function App() {
     e.preventDefault();
     setAuthError("");
     setAuthSubmitting(true);
+    setAuthSlow(false);
+    const slowTimer = setTimeout(() => setAuthSlow(true), 3000);
     try {
       if (authMode === "register") {
         await registerUser(authForm);
@@ -168,7 +176,9 @@ export default function App() {
     } catch (err) {
       setAuthError(err.message);
     } finally {
+      clearTimeout(slowTimer);
       setAuthSubmitting(false);
+      setAuthSlow(false);
     }
   }
 
@@ -592,11 +602,18 @@ export default function App() {
               </div>
               <button className="btn-primary" type="submit" disabled={authSubmitting}>
                 {authSubmitting
-                  ? "Please wait…"
+                  ? authMode === "login"
+                    ? "Signing in…"
+                    : "Creating account…"
                   : authMode === "login"
                   ? "Sign in"
                   : "Create account"}
               </button>
+              {authSlow && (
+                <p className="auth-sub" style={{ margin: 0, textAlign: "center", fontSize: 12.5 }}>
+                  Server is waking up — this can take up to 50 seconds on the free plan.
+                </p>
+              )}
             </form>
 
             <div className="auth-switch">

@@ -24,6 +24,11 @@ async function parseError(response) {
   }
 }
 
+export function wakeServer() {
+  // Fire-and-forget ping to wake Render's free instance while user reads the welcome page
+  fetch(`${API_BASE}/health`, { method: "GET" }).catch(() => {});
+}
+
 export async function registerUser({ full_name, email, password }) {
   const res = await fetch(`${API_BASE}/auth/register`, {
     method: "POST",

@@ -10,8 +10,6 @@ import re
 from typing import Optional
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
@@ -33,14 +31,18 @@ class LLMService:
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
         self.fallback_model = fallback_model or os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL)
-        self._client: Optional[genai.Client] = None
+        self._client = None
 
-    def _get_client(self) -> genai.Client:
+    def _get_client(self):
         if not self.api_key or self.api_key == "your_gemini_api_key_here":
             raise RuntimeError(
                 "GEMINI_API_KEY is not configured. Add it to backend/.env before calling Gemini."
             )
         if self._client is None:
+            # Lazy-import google-genai so server startup and login stay fast
+            from google import genai
+            from google.genai import types
+
             self._client = genai.Client(
                 api_key=self.api_key,
                 http_options=types.HttpOptions(timeout=DEFAULT_TIMEOUT_MS),
@@ -57,6 +59,8 @@ class LLMService:
 
         Falls back once to gemini-3.5-flash-lite on temporary 503/504/429 errors.
         """
+        from google.genai import types
+
         client = self._get_client()
         candidates = [self.model]
         if self.fallback_model and self.fallback_model != self.model:

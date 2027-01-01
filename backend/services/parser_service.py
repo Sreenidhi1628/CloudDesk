@@ -7,15 +7,15 @@ knows which section it belongs to.
 
 from pathlib import Path
 
-from docx import Document as DocxDocument
-from pypdf import PdfReader
-
 
 def extract_pdf_pages(file_path: Path) -> tuple[list[dict], int]:
     """Extract text page by page from a PDF file.
 
     Returns (units, total_page_count).
     """
+    # Lazy import so server startup stays fast
+    from pypdf import PdfReader
+
     reader = PdfReader(str(file_path))
     total_pages = len(reader.pages)
     units: list[dict] = []
@@ -40,6 +40,9 @@ def extract_docx_sections(file_path: Path) -> tuple[list[dict], int]:
 
     Returns (units, total_section_count).
     """
+    # Lazy import so server startup stays fast
+    from docx import Document as DocxDocument
+
     doc = DocxDocument(str(file_path))
     units: list[dict] = []
 
