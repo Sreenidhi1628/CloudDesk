@@ -72,6 +72,29 @@ class LocalTextEmbeddingFunction:
     def __call__(self, input: list[str]) -> list[list[float]]:
         return [self._embed_one(doc) for doc in input]
 
+    def embed_query(self, input: list[str]) -> list[list[float]]:
+        """Embed query text using the exact same method as documents (required by ChromaDB 1.5.9)."""
+        return self.__call__(input)
+
+    def embed_with_retries(self, input: list[str], **_retry_kwargs: Any) -> list[list[float]]:
+        return self.__call__(input)
+
+    def default_space(self) -> str:
+        return "cosine"
+
+    def supported_spaces(self) -> list[str]:
+        return ["cosine", "l2", "ip"]
+
+    def validate_config_update(self, old_config: dict, new_config: dict) -> None:
+        return
+
+    @staticmethod
+    def validate_config(config: dict) -> None:
+        return
+
+    def is_legacy(self) -> bool:
+        return False
+
 
 class VectorStore:
     """Simple wrapper around a persistent ChromaDB collection (lazy-loaded)."""
