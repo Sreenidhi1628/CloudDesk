@@ -19,9 +19,11 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   Sun,
   Trash2,
   Upload,
+  Volume2,
   X,
 } from "lucide-react";
 import {
@@ -108,6 +110,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceNote, setVoiceNote] = useState("");
+  const [speakingIdx, setSpeakingIdx] = useState(null);
   const [openTraceIdx, setOpenTraceIdx] = useState({});
   const [activeCitation, setActiveCitation] = useState({}); // { msgIdx: citIdx }
   const [error, setError] = useState("");
@@ -125,6 +128,9 @@ export default function App() {
         } catch {
           // ignore cleanup errors
         }
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
       }
     };
   }, []);
@@ -201,6 +207,8 @@ export default function App() {
   }
 
   function handleLogout() {
+    stopSpeaking();
+    stopListening();
     logoutUser();
     setUser(null);
     setShowAuth(false);
@@ -294,6 +302,76 @@ export default function App() {
     setSelectedIds((prev) =>
       prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId]
     );
+  }
+
+  function buildSpokenText(msg) {
+    // Exclude citations, file/page tags, and bracketed reference markers like [C1]
+    const stripRefs = (text) =>
+      String(text || "")
+        .replace(/\[\s*C\d+\s*\]/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const parts = [];
+    if (msg.content) parts.push(stripRefs(msg.content));
+    if (msg.key_points && msg.key_points.length > 0) {
+      parts.push(...msg.key_points.map(stripRefs));
+    }
+    if (msg.items && msg.items.length > 0) {
+      parts.push(
+        ...msg.items.map((it) => `${stripRefs(it.category)}: ${stripRefs(it.value)}`)
+      );
+    }
+    if (msg.similarities && msg.similarities.length > 0) {
+      parts.push("Similarities.", ...msg.similarities.map(stripRefs));
+    }
+    if (msg.differences && msg.differences.length > 0) {
+      parts.push("Differences.");
+      for (const diff of msg.differences) {
+        const vals = (diff.details || []).map((d) => stripRefs(d.value)).join(". ");
+        parts.push(`${stripRefs(diff.aspect)}: ${vals}`);
+      }
+    }
+    return parts.filter(Boolean).join(". ");
+  }
+
+  function stopSpeaking() {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingIdx(null);
+  }
+
+  function toggleSpeak(msg, idx) {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setVoiceNote("Read-aloud isn’t supported in this browser.");
+      return;
+    }
+
+    if (speakingIdx === idx) {
+      stopSpeaking();
+      return;
+    }
+
+    const spokenText = buildSpokenText(msg);
+    if (!spokenText) return;
+
+    setVoiceNote("");
+    window.speechSynthesis.cancel();
+
+    const utterance = new SpeechSynthesisUtterance(spokenText);
+    utterance.lang = "en-IN";
+    utterance.onend = () => setSpeakingIdx(null);
+    utterance.onerror = () => setSpeakingIdx(null);
+
+    const voices = window.speechSynthesis.getVoices?.() || [];
+    const preferred =
+      voices.find((v) => v.lang && v.lang.toLowerCase() === "en-in") ||
+      voices.find((v) => v.lang && v.lang.toLowerCase().startsWith("en-"));
+    if (preferred) utterance.voice = preferred;
+
+    setSpeakingIdx(idx);
+    window.speechSynthesis.speak(utterance);
   }
 
   function stopListening() {
@@ -1129,6 +1207,16 @@ export default function App() {
                         {msg.retries_used} search retr{msg.retries_used > 1 ? "ies" : "y"}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      className={`speak-btn ${speakingIdx === idx ? "speaking" : ""}`}
+                      onClick={() => toggleSpeak(msg, idx)}
+                      aria-label={speakingIdx === idx ? "Stop reading aloud" : "Read answer aloud"}
+                      title={speakingIdx === idx ? "Stop" : "Read aloud"}
+                    >
+                      {speakingIdx === idx ? <Square size={11} /> : <Volume2 size={13} />}
+                      {speakingIdx === idx ? "Stop" : "Listen"}
+                    </button>
                   </div>
 
                   <div>{msg.content}</div>
