@@ -1505,6 +1505,91 @@ button {
   color: #a5b4fc;
 }
 
+/* Voice Mode Switch & Status Bar */
+.voice-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  min-height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-alt);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.voice-mode-toggle:hover {
+  border-color: var(--brand-from);
+  color: var(--brand-from);
+}
+
+.voice-mode-toggle.active {
+  background: var(--brand-gradient);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(79, 70, 229, 0.28);
+}
+
+.voice-phase-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 20px;
+  background: var(--brand-soft);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.voice-phase-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.voice-phase-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.voice-phase-listening .voice-phase-dot {
+  background: #dc2626;
+  animation: micPulse 1.4s ease-in-out infinite;
+}
+
+.voice-phase-thinking .voice-phase-dot {
+  background: #d97706;
+}
+
+.voice-phase-speaking .voice-phase-dot {
+  background: #16a34a;
+}
+
+.voice-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--danger);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.voice-stop-btn:hover {
+  filter: brightness(0.96);
+}
+
 .banner-error {
   margin: 10px 14px 0;
   padding: 10px 12px;

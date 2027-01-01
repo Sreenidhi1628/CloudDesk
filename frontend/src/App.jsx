@@ -110,6 +110,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceNote, setVoiceNote] = useState("");
+  const [voiceMode, setVoiceMode] = useState(false);
+  const [voicePhase, setVoicePhase] = useState("idle"); // 'idle' | 'listening' | 'thinking' | 'speaking'
   const [speakingIdx, setSpeakingIdx] = useState(null);
   const [openTraceIdx, setOpenTraceIdx] = useState({});
   const [activeCitation, setActiveCitation] = useState({}); // { msgIdx: citIdx }
@@ -119,9 +121,17 @@ export default function App() {
   const messagesEndRef = useRef(null);
   const recognitionRef = useRef(null);
   const speechBaseTextRef = useRef("");
+  const voiceModeRef = useRef(false);
+  const voiceTranscriptRef = useRef("");
+  const selectedIdsRef = useRef([]);
+
+  useEffect(() => {
+    selectedIdsRef.current = selectedIds;
+  }, [selectedIds]);
 
   useEffect(() => {
     return () => {
+      voiceModeRef.current = false;
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -207,6 +217,7 @@ export default function App() {
   }
 
   function handleLogout() {
+    stopVoiceMode();
     stopSpeaking();
     stopListening();
     logoutUser();
@@ -453,35 +464,197 @@ export default function App() {
     }
   }
 
-  async function submitQuestion(promptText) {
+  function stopVoiceMode() {
+    voiceModeRef.current = false;
+    setVoiceMode(false);
+    setVoicePhase("idle");
+    setVoiceNote("");
+    stopSpeaking();
+    stopListening();
+  }
+
+  function speakForVoiceMode(msg) {
+    if (!voiceModeRef.current) return;
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setVoiceNote("Read-aloud isn’t supported in this browser.");
+      stopVoiceMode();
+      return;
+    }
+
+    // Never listen while speaking
+    stopListening();
+    const spokenText = buildSpokenText(msg);
+    if (!spokenText) {
+      if (voiceModeRef.current) startVoiceModeListening();
+      return;
+    }
+
+    window.speechSynthesis.cancel();
+    setVoicePhase("speaking");
+    const utterance = new SpeechSynthesisUtterance(spokenText);
+    utterance.lang = "en-IN";
+
+    const voices = window.speechSynthesis.getVoices?.() || [];
+    const preferred =
+      voices.find((v) => v.lang && v.lang.toLowerCase() === "en-in") ||
+      voices.find((v) => v.lang && v.lang.toLowerCase().startsWith("en-"));
+    if (preferred) utterance.voice = preferred;
+
+    const afterSpeak = () => {
+      setSpeakingIdx(null);
+      if (voiceModeRef.current) {
+        startVoiceModeListening();
+      } else {
+        setVoicePhase("idle");
+      }
+    };
+    utterance.onend = afterSpeak;
+    utterance.onerror = afterSpeak;
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function startVoiceModeListening() {
+    if (!voiceModeRef.current) return;
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setVoiceNote("Voice mode isn’t supported in this browser. Try Chrome or Edge.");
+      voiceModeRef.current = false;
+      setVoiceMode(false);
+      setVoicePhase("idle");
+      return;
+    }
+
+    // Ensure speech output is stopped before opening mic
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingIdx(null);
+    voiceTranscriptRef.current = "";
+
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.lang = "en-IN";
+      recognition.interimResults = true;
+      recognition.continuous = false;
+
+      recognition.onstart = () => {
+        setListening(true);
+        setVoicePhase("listening");
+      };
+
+      recognition.onresult = (event) => {
+        let spoken = "";
+        for (let i = 0; i < event.results.length; i += 1) {
+          spoken += event.results[i][0].transcript;
+        }
+        voiceTranscriptRef.current = spoken.trim();
+        setQuestion(voiceTranscriptRef.current);
+      };
+
+      recognition.onerror = (event) => {
+        setListening(false);
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          setVoiceNote(
+            "Microphone access was denied. Please allow mic permission in your browser settings."
+          );
+          voiceModeRef.current = false;
+          setVoiceMode(false);
+          setVoicePhase("idle");
+        } else if (event.error === "audio-capture") {
+          setVoiceNote("No microphone was found on this device.");
+          voiceModeRef.current = false;
+          setVoiceMode(false);
+          setVoicePhase("idle");
+        } else if (event.error === "no-speech" && voiceModeRef.current) {
+          // Stay ready and gently retry listening when still in Voice mode
+          setTimeout(() => {
+            if (voiceModeRef.current) startVoiceModeListening();
+          }, 400);
+        }
+      };
+
+      recognition.onend = () => {
+        setListening(false);
+        if (!voiceModeRef.current) {
+          setVoicePhase("idle");
+          return;
+        }
+        const captured = voiceTranscriptRef.current.trim();
+        voiceTranscriptRef.current = "";
+        if (captured) {
+          submitQuestion(captured, { fromVoiceMode: true });
+        }
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      setListening(false);
+      setVoiceNote("Could not start Voice mode. Please check microphone permissions.");
+      voiceModeRef.current = false;
+      setVoiceMode(false);
+      setVoicePhase("idle");
+    }
+  }
+
+  function toggleVoiceMode() {
+    if (voiceModeRef.current) {
+      stopVoiceMode();
+      return;
+    }
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setVoiceNote("Voice mode isn’t supported in this browser. Try Chrome or Edge.");
+      return;
+    }
+    setVoiceNote("");
+    voiceModeRef.current = true;
+    setVoiceMode(true);
+    startVoiceModeListening();
+  }
+
+  async function submitQuestion(promptText, { fromVoiceMode = false } = {}) {
     const prompt = promptText.trim();
     if (!prompt || busy) return;
     if (listening) stopListening();
+    if (!fromVoiceMode && voiceModeRef.current && typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
     setVoiceNote("");
     setError("");
     setQuestion("");
     setMessages((prev) => [...prev, { role: "user", content: prompt }]);
     setBusy(true);
+    if (voiceModeRef.current) setVoicePhase("thinking");
     try {
-      const res = await askAgent({ question: prompt, documentIds: selectedIds });
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: res.content,
-          tool_used: res.tool_used,
-          is_grounded: res.is_grounded,
-          citations: res.citations || [],
-          key_points: res.key_points || [],
-          items: res.items || [],
-          similarities: res.similarities || [],
-          differences: res.differences || [],
-          steps: res.steps || [],
-          retries_used: res.retries_used || 0,
-        },
-      ]);
+      const res = await askAgent({
+        question: prompt,
+        documentIds: selectedIdsRef.current,
+      });
+      const assistantMsg = {
+        role: "assistant",
+        content: res.content,
+        tool_used: res.tool_used,
+        is_grounded: res.is_grounded,
+        citations: res.citations || [],
+        key_points: res.key_points || [],
+        items: res.items || [],
+        similarities: res.similarities || [],
+        differences: res.differences || [],
+        steps: res.steps || [],
+        retries_used: res.retries_used || 0,
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+      setBusy(false);
+      if (voiceModeRef.current) {
+        speakForVoiceMode(assistantMsg);
+      }
+      return;
     } catch (err) {
       setError(err.message);
+      if (voiceModeRef.current) stopVoiceMode();
     } finally {
       setBusy(false);
     }
@@ -1158,8 +1331,40 @@ export default function App() {
                 Clear
               </button>
             )}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={voiceMode}
+              className={`voice-mode-toggle ${voiceMode ? "active" : ""}`}
+              onClick={toggleVoiceMode}
+            >
+              <Mic size={13} />
+              Voice mode
+            </button>
           </div>
         </header>
+
+        {voiceMode && (
+          <div className={`voice-phase-bar voice-phase-${voicePhase}`} role="status">
+            <span className="voice-phase-left">
+              <span className="voice-phase-dot" />
+              <span>
+                {voicePhase === "listening" && "Listening… speak your question"}
+                {voicePhase === "thinking" && "Thinking… searching your documents"}
+                {voicePhase === "speaking" && "Speaking… mic paused"}
+                {voicePhase === "idle" && "Voice mode ready"}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="voice-stop-btn"
+              onClick={stopVoiceMode}
+            >
+              <Square size={11} />
+              Stop
+            </button>
+          </div>
+        )}
 
         <div className="messages">
           {messages.length === 0 ? (
