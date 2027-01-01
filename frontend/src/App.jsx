@@ -540,7 +540,7 @@ export default function App() {
           </button>
 
           <div className="auth-card">
-            <h1>{authMode === "login" ? "Welcome back" : "Create your account"}</h1>
+            <h1>{authMode === "login" ? "Welcome to CloudDesk" : "Create your account"}</h1>
             <p className="auth-sub">
               {authMode === "login"
                 ? "Sign in to access your private folders and document chat."
