@@ -23,6 +23,7 @@ import urllib.request
 BACKEND_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BACKEND_DIR))
 
+from services import cloudinary_service
 from services.chunker_service import chunk_units
 from services.db import Document, DocumentChunk, get_engine, init_db
 from services.parser_service import extract_document
@@ -41,6 +42,22 @@ def download_file(url: str, dest: Path, timeout: int = 45) -> None:
             if not buf:
                 break
             out.write(buf)
+
+
+def download_document_from_cloudinary(doc: Document, dest: Path) -> None:
+    """Try public URL first; if Cloudinary returns 401 for PDFs, use a signed download URL."""
+    try:
+        download_file(doc.cloudinary_url, dest)
+        return
+    except Exception as first_err:
+        if doc.cloudinary_public_id and cloudinary_service.is_configured():
+            signed_url = cloudinary_service.get_signed_download_url(
+                doc.cloudinary_public_id,
+                file_type="",
+            )
+            download_file(signed_url, dest)
+            return
+        raise first_err
 
 
 def reindex_all(only_missing: bool = False) -> tuple[int, int]:
@@ -88,17 +105,50 @@ def reindex_all(only_missing: bool = False) -> tuple[int, int]:
                 doc.error_message = None
                 db.commit()
 
-                download_file(doc.cloudinary_url, tmp_path)
-                units, page_count, section_count = extract_document(tmp_path, doc.file_type)
-                if not units:
-                    raise ValueError("No readable text found in document.")
+                try:
+                    download_document_from_cloudinary(doc, tmp_path)
+                    units, page_count, section_count = extract_document(tmp_path, doc.file_type)
+                    if not units:
+                        raise ValueError("No readable text found in document.")
+                    chunks = chunk_units(
+                        units=units,
+                        document_id=doc.id,
+                        file_name=doc.file_name,
+                        file_type=doc.file_type,
+                    )
+                except Exception as dl_err:
+                    # Fallback: re-embed existing chunk text already stored in PostgreSQL
+                    existing_rows = (
+                        db.query(DocumentChunk)
+                        .filter(DocumentChunk.document_id == doc.id)
+                        .order_by(DocumentChunk.chunk_index.asc())
+                        .all()
+                    )
+                    if not existing_rows:
+                        raise dl_err
+                    logger.warning(
+                        "Cloudinary download failed for %s (%s); re-embedding %d existing DB chunks.",
+                        doc.file_name,
+                        type(dl_err).__name__,
+                        len(existing_rows),
+                    )
+                    page_count = doc.page_count
+                    section_count = doc.section_count
+                    chunks = [
+                        {
+                            "chroma_id": ch.chroma_id,
+                            "document_id": doc.id,
+                            "file_name": doc.file_name,
+                            "file_type": doc.file_type,
+                            "chunk_index": ch.chunk_index,
+                            "page_number": ch.page_number,
+                            "section_title": ch.section_title or "",
+                            "location": f"Page {ch.page_number}" if ch.page_number else (f"Section: {ch.section_title}" if ch.section_title else "Document"),
+                            "text": ch.content_preview,
+                        }
+                        for ch in existing_rows
+                    ]
 
-                chunks = chunk_units(
-                    units=units,
-                    document_id=doc.id,
-                    file_name=doc.file_name,
-                    file_type=doc.file_type,
-                )
                 saved = store.add_chunks(chunks, user_id=doc.user_id, replace_existing=True)
 
                 doc.page_count = page_count

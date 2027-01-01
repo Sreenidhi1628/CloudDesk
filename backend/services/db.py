@@ -12,6 +12,7 @@ from typing import Generator
 from uuid import uuid4
 
 from dotenv import load_dotenv
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -24,36 +25,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
-from sqlalchemy.types import TypeDecorator
 
 from services.embedding_service import EMBEDDING_DIM
-
-try:
-    from pgvector.sqlalchemy import Vector as PGVector
-except ImportError:
-    PGVector = None
-
-
-class EmbeddingType(TypeDecorator):
-    """Stores pgvector(768) on PostgreSQL and JSON float list on SQLite (for tests)."""
-
-    impl = JSON
-    cache_ok = True
-
-    def load_dialect_impl(self, dialect):
-        if dialect.name == "postgresql" and PGVector is not None:
-            return dialect.type_descriptor(PGVector(EMBEDDING_DIM))
-        return dialect.type_descriptor(JSON())
-
-    def process_bind_param(self, value, dialect):
-        if value is None:
-            return None
-        return [float(x) for x in value]
-
-    def process_result_value(self, value, dialect):
-        if value is None:
-            return None
-        return [float(x) for x in value]
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
@@ -134,7 +107,7 @@ class DocumentChunk(Base):
     page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     section_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     content_preview: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingType(), nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
@@ -203,7 +176,7 @@ def get_engine():
 
 
 def init_db() -> None:
-    """Create all CloudDesk tables and enable pgvector safely on PostgreSQL."""
+    """Create all CloudDesk tables and ensure document_chunks.embedding is vector(768)."""
     engine = get_engine()
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
@@ -218,19 +191,40 @@ def init_db() -> None:
                     "ADD COLUMN IF NOT EXISTS user_id VARCHAR(36) REFERENCES users(id) ON DELETE CASCADE"
                 )
             )
-            conn.execute(
+            col_type = conn.execute(
                 text(
-                    f"ALTER TABLE document_chunks "
-                    f"ADD COLUMN IF NOT EXISTS embedding vector({EMBEDDING_DIM})"
+                    "SELECT format_type(a.atttypid, a.atttypmod) "
+                    "FROM pg_attribute a "
+                    "JOIN pg_class c ON a.attrelid = c.oid "
+                    "JOIN pg_namespace n ON c.relnamespace = n.oid "
+                    "WHERE c.relname = 'document_chunks' "
+                    "AND n.nspname = current_schema() "
+                    "AND a.attname = 'embedding' "
+                    "AND NOT a.attisdropped"
                 )
-            )
+            ).scalar()
+            expected_type = f"vector({EMBEDDING_DIM})"
+            if col_type is None:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE document_chunks "
+                        f"ADD COLUMN embedding {expected_type}"
+                    )
+                )
+            elif col_type != expected_type:
+                # Clear incompatible old embeddings safely without deleting documents or chunk rows
+                conn.execute(
+                    text(
+                        f"ALTER TABLE document_chunks "
+                        f"ALTER COLUMN embedding TYPE {expected_type} USING NULL"
+                    )
+                )
             conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_document_chunks_user_id "
                     "ON document_chunks (user_id)"
                 )
             )
-            # Backfill user_id from parent documents for any legacy rows
             conn.execute(
                 text(
                     "UPDATE document_chunks dc SET user_id = d.user_id "

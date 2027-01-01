@@ -52,6 +52,19 @@ def upload_raw_file(file_path: Path, public_id: str) -> tuple[str, str]:
     return result["public_id"], result["secure_url"]
 
 
+def get_signed_download_url(public_id: str, file_type: str = "") -> str:
+    """Generate a short-lived signed Cloudinary URL for raw files (bypasses PDF delivery 401)."""
+    _configure()
+    import cloudinary.utils
+
+    return cloudinary.utils.private_download_url(
+        public_id,
+        format=file_type.lower().lstrip(".") if file_type else None,
+        resource_type="raw",
+        type="upload",
+    )
+
+
 def delete_raw_file(public_id: Optional[str]) -> None:
     """Delete a raw file from Cloudinary. Ignores missing/empty public IDs."""
     if not public_id or not is_configured():
