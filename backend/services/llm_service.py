@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from dotenv import load_dotenv
 
@@ -21,10 +21,44 @@ load_dotenv(ENV_PATH)
 DEFAULT_MODEL = "gemini-helium"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_TIMEOUT_MS = 20000  # 20 seconds per call
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_BASE_DELAY_SECONDS = 1.0
+
+FRIENDLY_BUSY_MESSAGE = "The AI service is temporarily busy. Please try again in a moment."
+FRIENDLY_TIMEOUT_MESSAGE = "The AI took too long to respond. Please try again in a moment."
 
 
 class LLMTimeoutError(TimeoutError):
     """Raised when the Gemini API exceeds the configured timeout."""
+
+
+class LLMServiceUnavailableError(RuntimeError):
+    """Raised when Gemini remains unavailable (503/429) after retries and fallback."""
+
+
+def _is_retryable_status(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(
+        code in msg
+        for code in (
+            "503",
+            "429",
+            "504",
+            "UNAVAILABLE",
+            "RESOURCE_EXHAUSTED",
+            "RATE_LIMIT",
+            "RATE LIMIT",
+            "DEADLINE_EXCEEDED",
+            "TIMEOUT",
+        )
+    )
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return isinstance(exc, TimeoutError) or any(
+        code in msg for code in ("504", "DEADLINE_EXCEEDED", "TIMEOUT")
+    )
 
 
 class LLMService:
@@ -35,10 +69,16 @@ class LLMService:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
         fallback_model: Optional[str] = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        base_delay: float = DEFAULT_BASE_DELAY_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ):
         self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
         self.fallback_model = fallback_model or os.getenv("GEMINI_FALLBACK_MODEL", FALLBACK_MODEL)
+        self.max_retries = max_retries
+        self.base_delay = base_delay
+        self._sleep = sleep_fn
         self._client = None
 
     def _get_client(self):
@@ -65,7 +105,8 @@ class LLMService:
     ) -> str:
         """Send a prompt to Gemini and return the reply text.
 
-        Falls back once to gemini-3.5-flash-lite on temporary 503/504/429 errors.
+        Retries 503/429/timeout errors up to ``max_retries`` times with increasing
+        delays, then falls back to ``fallback_model`` (default: gemini-3.5-flash-lite).
         """
         from google.genai import types
 
@@ -75,7 +116,7 @@ class LLMService:
             candidates.append(self.fallback_model)
 
         last_err: Optional[Exception] = None
-        for model_name in candidates:
+        for model_idx, model_name in enumerate(candidates):
             config_kwargs: dict = {}
             if model_name == "gemini-helium":
                 config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
@@ -84,31 +125,61 @@ class LLMService:
             if json_mode:
                 config_kwargs["response_mime_type"] = "application/json"
 
-            t0 = time.perf_counter()
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**config_kwargs),
-                )
-                elapsed_ms = (time.perf_counter() - t0) * 1000
-                logger.info("gemini_call model=%s ms=%.1f status=ok", model_name, elapsed_ms)
-                return (response.text or "").strip()
-            except Exception as exc:
-                elapsed_ms = (time.perf_counter() - t0) * 1000
-                msg = str(exc)
-                last_err = exc
-                logger.warning("gemini_call model=%s ms=%.1f status=error err=%s", model_name, elapsed_ms, type(exc).__name__)
-                if any(code in msg for code in ("503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED", "429", "Timeout", "timeout")):
-                    continue
-                raise
+            # Up to max_retries retries on primary; 1 quick retry on fallback to stay fast
+            retries_for_model = self.max_retries if model_idx == 0 else min(1, self.max_retries)
+            for attempt in range(retries_for_model + 1):
+                t0 = time.perf_counter()
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(**config_kwargs),
+                    )
+                    elapsed_ms = (time.perf_counter() - t0) * 1000
+                    logger.info(
+                        "gemini_call model=%s attempt=%d ms=%.1f status=ok",
+                        model_name,
+                        attempt + 1,
+                        elapsed_ms,
+                    )
+                    return (response.text or "").strip()
+                except Exception as exc:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000
+                    last_err = exc
+                    logger.warning(
+                        "gemini_call model=%s attempt=%d ms=%.1f status=error err=%s",
+                        model_name,
+                        attempt + 1,
+                        elapsed_ms,
+                        type(exc).__name__,
+                    )
+                    if not _is_retryable_status(exc):
+                        raise
+                    if attempt < retries_for_model:
+                        delay = self.base_delay * (2 ** attempt)
+                        logger.info(
+                            "gemini_retry model=%s retry=%d/%d delay=%.1fs",
+                            model_name,
+                            attempt + 1,
+                            retries_for_model,
+                            delay,
+                        )
+                        self._sleep(delay)
+                        continue
+                    # Exhausted retries on this model — move to fallback if available
+                    if model_idx < len(candidates) - 1:
+                        logger.warning(
+                            "gemini_fallback from=%s to=%s",
+                            model_name,
+                            candidates[model_idx + 1],
+                        )
+                    break
 
         if last_err is not None:
-            msg = str(last_err)
-            if any(code in msg for code in ("504", "DEADLINE_EXCEEDED", "Timeout", "timeout")) or isinstance(last_err, TimeoutError):
-                raise LLMTimeoutError(
-                    "The AI took too long to respond. Please try again in a moment."
-                ) from last_err
+            if _is_timeout_error(last_err):
+                raise LLMTimeoutError(FRIENDLY_TIMEOUT_MESSAGE) from last_err
+            if _is_retryable_status(last_err):
+                raise LLMServiceUnavailableError(FRIENDLY_BUSY_MESSAGE) from last_err
             raise last_err
         return ""
 

@@ -48,7 +48,11 @@ from services.db import (
     get_db,
     init_db,
 )
-from services.llm_service import LLMTimeoutError
+from services.llm_service import (
+    FRIENDLY_BUSY_MESSAGE,
+    LLMServiceUnavailableError,
+    LLMTimeoutError,
+)
 from services.parser_service import extract_document
 from services.rag_service import answer_question
 from services.vector_service import vector_store
@@ -901,6 +905,20 @@ def delete_document(
 # ---------------------------------------------------------------------------
 # Chat, Agentic RAG & Knowledge Discovery
 # ---------------------------------------------------------------------------
+def _raise_friendly_ai_error(exc: Exception) -> None:
+    """Never expose raw Gemini error JSON to users."""
+    if isinstance(exc, LLMTimeoutError):
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
+    if isinstance(exc, LLMServiceUnavailableError):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=FRIENDLY_BUSY_MESSAGE) from exc
+    if isinstance(exc, RuntimeError):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Something went wrong while contacting the AI service. Please try again.",
+    ) from exc
+
+
 @app.post("/api/v1/chat", tags=["Chat"], summary="Ask a grounded question across all ready documents")
 def chat_with_documents(
     payload: ChatRequest,
@@ -915,12 +933,8 @@ def chat_with_documents(
             top_k=payload.top_k,
         )
         return {"question": payload.question, **result}
-    except LLMTimeoutError as exc:
-        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Chat failed: {exc}") from exc
+        _raise_friendly_ai_error(exc)
 
 
 @app.post("/api/v1/agent/chat", tags=["Agent"], summary="Run the agentic Plan → Search → Check → Retry workflow")
@@ -945,12 +959,8 @@ def agent_chat(
                 max_retries=payload.max_retries,
             ),
         }
-    except LLMTimeoutError as exc:
-        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Agent failed: {exc}") from exc
+        _raise_friendly_ai_error(exc)
 
 
 @app.post("/api/v1/ai/summarize", tags=["AI Tools"], summary="Generate a brief or detailed summary of a document")
@@ -967,7 +977,10 @@ def ai_summarize(
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
 
-    res = summarize_document(doc.id, store=vector_store, style=payload.style, user_id=current_user.id)
+    try:
+        res = summarize_document(doc.id, store=vector_store, style=payload.style, user_id=current_user.id)
+    except Exception as exc:
+        _raise_friendly_ai_error(exc)
     insight = DocumentInsight(
         user_id=current_user.id,
         document_id=doc.id,
@@ -994,7 +1007,10 @@ def ai_extract(
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
 
-    res = extract_key_info(doc.id, store=vector_store, focus=payload.focus, user_id=current_user.id)
+    try:
+        res = extract_key_info(doc.id, store=vector_store, focus=payload.focus, user_id=current_user.id)
+    except Exception as exc:
+        _raise_friendly_ai_error(exc)
     insight = DocumentInsight(
         user_id=current_user.id,
         document_id=doc.id,
@@ -1024,7 +1040,10 @@ def ai_compare(
             detail="One or more documents were not found.",
         )
 
-    res = compare_documents(payload.document_ids, store=vector_store, focus=payload.focus, user_id=current_user.id)
+    try:
+        res = compare_documents(payload.document_ids, store=vector_store, focus=payload.focus, user_id=current_user.id)
+    except Exception as exc:
+        _raise_friendly_ai_error(exc)
     insight = DocumentInsight(
         user_id=current_user.id,
         document_id=None,

@@ -116,6 +116,7 @@ export default function App() {
   const [openTraceIdx, setOpenTraceIdx] = useState({});
   const [activeCitation, setActiveCitation] = useState({}); // { msgIdx: citIdx }
   const [error, setError] = useState("");
+  const [canRetry, setCanRetry] = useState(false);
 
   const fileInputRef = useRef(null);
   const messagesEndRef = useRef(null);
@@ -124,6 +125,7 @@ export default function App() {
   const voiceModeRef = useRef(false);
   const voiceTranscriptRef = useRef("");
   const selectedIdsRef = useRef([]);
+  const lastRetryActionRef = useRef(null);
 
   useEffect(() => {
     selectedIdsRef.current = selectedIds;
@@ -647,6 +649,8 @@ export default function App() {
         retries_used: res.retries_used || 0,
       };
       setMessages((prev) => [...prev, assistantMsg]);
+      lastRetryActionRef.current = null;
+      setCanRetry(false);
       setBusy(false);
       if (voiceModeRef.current) {
         speakForVoiceMode(assistantMsg);
@@ -654,6 +658,8 @@ export default function App() {
       return;
     } catch (err) {
       setError(err.message);
+      lastRetryActionRef.current = () => submitQuestion(prompt);
+      setCanRetry(true);
       if (voiceModeRef.current) stopVoiceMode();
     } finally {
       setBusy(false);
@@ -667,10 +673,12 @@ export default function App() {
 
   async function handleSummarize(doc) {
     setError("");
+    setCanRetry(false);
     setMessages((prev) => [...prev, { role: "user", content: `Summarise “${doc.file_name}”` }]);
     setBusy(true);
     try {
       const res = await summarizeDoc(doc.id, "brief");
+      lastRetryActionRef.current = null;
       setMessages((prev) => [
         ...prev,
         {
@@ -684,6 +692,8 @@ export default function App() {
       ]);
     } catch (err) {
       setError(err.message);
+      lastRetryActionRef.current = () => handleSummarize(doc);
+      setCanRetry(true);
     } finally {
       setBusy(false);
     }
@@ -691,6 +701,7 @@ export default function App() {
 
   async function handleExtract(doc) {
     setError("");
+    setCanRetry(false);
     setMessages((prev) => [
       ...prev,
       { role: "user", content: `Extract key information from “${doc.file_name}”` },
@@ -698,6 +709,7 @@ export default function App() {
     setBusy(true);
     try {
       const res = await extractKeyInfoDoc(doc.id);
+      lastRetryActionRef.current = null;
       const summary =
         res.items && res.items.length > 0
           ? `Extracted ${res.items.length} key items from ${res.file_name}.`
@@ -715,6 +727,8 @@ export default function App() {
       ]);
     } catch (err) {
       setError(err.message);
+      lastRetryActionRef.current = () => handleExtract(doc);
+      setCanRetry(true);
     } finally {
       setBusy(false);
     }
@@ -723,6 +737,7 @@ export default function App() {
   async function handleCompare() {
     if (selectedIds.length < 2) return;
     setError("");
+    setCanRetry(false);
     setMessages((prev) => [
       ...prev,
       { role: "user", content: `Compare ${selectedIds.length} selected documents` },
@@ -730,6 +745,7 @@ export default function App() {
     setBusy(true);
     try {
       const res = await compareDocs(selectedIds.slice(0, 5));
+      lastRetryActionRef.current = null;
       setMessages((prev) => [
         ...prev,
         {
@@ -744,6 +760,8 @@ export default function App() {
       ]);
     } catch (err) {
       setError(err.message);
+      lastRetryActionRef.current = () => handleCompare();
+      setCanRetry(true);
     } finally {
       setBusy(false);
     }
@@ -1215,9 +1233,33 @@ export default function App() {
         {error && (
           <div className="banner-error" role="alert">
             <span>{error}</span>
-            <button className="btn-danger-icon" onClick={() => setError("")} aria-label="Dismiss error">
-              <X size={14} />
-            </button>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {canRetry && lastRetryActionRef.current && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    const fn = lastRetryActionRef.current;
+                    setError("");
+                    setCanRetry(false);
+                    if (fn) fn();
+                  }}
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                className="btn-danger-icon"
+                onClick={() => {
+                  setError("");
+                  setCanRetry(false);
+                }}
+                aria-label="Dismiss error"
+              >
+                <X size={14} />
+              </button>
+            </span>
           </div>
         )}
 
