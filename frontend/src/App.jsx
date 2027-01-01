@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlignLeft,
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   FileText,
   FileType2,
   Folder,
@@ -18,7 +20,6 @@ import {
   Search,
   Send,
   ShieldCheck,
-  Sparkles,
   Square,
   Sun,
   Trash2,
@@ -48,22 +49,10 @@ import {
 const THEME_KEY = "clouddesk_theme";
 
 const SAMPLE_QUESTIONS = [
-  {
-    label: "Key deadlines",
-    prompt: "What important dates or deadlines are mentioned across my documents?",
-  },
-  {
-    label: "Compare policies",
-    prompt: "Compare the key differences between my documents.",
-  },
-  {
-    label: "Main points",
-    prompt: "Summarise the main points from my uploaded files.",
-  },
-  {
-    label: "Extract amounts",
-    prompt: "Extract all prices, fees, or amounts mentioned in my documents.",
-  },
+  "Define the key terms in Unit 1.",
+  "Compare the protocols covered in my notes.",
+  "List the important dates and exam topics.",
+  "Explain the main algorithms with examples.",
 ];
 
 function formatBytes(bytes) {
@@ -804,11 +793,13 @@ export default function App() {
         </button>
 
         <main className="welcome-card">
-          <div className="welcome-card-mark">C</div>
+          <div className="welcome-card-mark">
+            <BookOpen size={22} />
+          </div>
           <h1>CloudDesk</h1>
           <p>
-            Agentic RAG document management and knowledge discovery platform for
-            PDF and DOCX files, with verified page and section citations.
+            A quiet workspace for your lecture notes, PDFs, and Word handouts.
+            Ask questions and see the exact page behind every answer.
           </p>
           <button
             type="button"
@@ -819,7 +810,7 @@ export default function App() {
               setShowAuth(true);
             }}
           >
-            Get Started
+            Get started
             <ArrowRight size={16} />
           </button>
         </main>
@@ -835,54 +826,52 @@ export default function App() {
       <div className="auth-screen">
         <section className="auth-hero">
           <div className="auth-brand">
-            <div className="brand-mark">C</div>
+            <div className="brand-mark">
+              <BookOpen size={15} />
+            </div>
             <span className="brand-name">CloudDesk</span>
           </div>
 
           <div className="auth-hero-inner">
-            <h2>Your documents, answered with proof.</h2>
+            <h2>Keep your study notes close and cited.</h2>
             <p className="auth-hero-lead">
-              Organise PDF and Word files into folders and let CloudDesk search,
-              summarise, extract, and compare across your entire library—always
-              citing the exact page or section.
+              File your PDFs and Word documents into folders. Every answer comes
+              only from your own notes, with the file name and page beside it.
             </p>
 
-            <div className="auth-features">
-              <div className="auth-feature-item">
-                <div className="auth-feature-icon">
-                  <ShieldCheck size={18} />
+            <div className="auth-notes">
+              <div className="auth-note-item">
+                <div className="auth-note-icon">
+                  <ShieldCheck size={17} />
                 </div>
                 <div>
-                  <div className="auth-feature-title">Grounded & verified citations</div>
-                  <div className="auth-feature-desc">
-                    Answers come strictly from your uploaded files with file name
-                    and page or section tags.
+                  <div className="auth-note-title">Answers grounded in your files</div>
+                  <div className="auth-note-desc">
+                    If a fact is not in your notes, CloudDesk tells you plainly.
                   </div>
                 </div>
               </div>
 
-              <div className="auth-feature-item">
-                <div className="auth-feature-icon">
-                  <MessageSquareText size={18} />
+              <div className="auth-note-item">
+                <div className="auth-note-icon">
+                  <MessageSquareText size={17} />
                 </div>
                 <div>
-                  <div className="auth-feature-title">Multi-document agentic search</div>
-                  <div className="auth-feature-desc">
-                    Searches all ready documents automatically, combines facts,
-                    and highlights disagreements.
+                  <div className="auth-note-title">Searches every ready document</div>
+                  <div className="auth-note-desc">
+                    Ask across all units at once and see where files disagree.
                   </div>
                 </div>
               </div>
 
-              <div className="auth-feature-item">
-                <div className="auth-feature-icon">
-                  <GitCompare size={18} />
+              <div className="auth-note-item">
+                <div className="auth-note-icon">
+                  <GitCompare size={17} />
                 </div>
                 <div>
-                  <div className="auth-feature-title">Summarise, extract & compare</div>
-                  <div className="auth-feature-desc">
-                    Turn dense reports and contracts into structured key points
-                    and side-by-side comparisons in seconds.
+                  <div className="auth-note-title">Summaries, key facts, and comparisons</div>
+                  <div className="auth-note-desc">
+                    Turn long chapters into concise revision notes in one click.
                   </div>
                 </div>
               </div>
@@ -890,7 +879,7 @@ export default function App() {
           </div>
 
           <div className="auth-hero-foot">
-            Private per-account workspace · PDF & DOCX · Powered by Gemini & ChromaDB
+            Private workspace for PDF and DOCX notes.
           </div>
         </section>
 
@@ -1033,7 +1022,9 @@ export default function App() {
       <aside className={`sidebar ${mobileMenuOpen ? "open" : ""}`}>
         <div className="brand" style={{ justifyContent: "space-between" }}>
           <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div className="brand-mark">C</div>
+            <div className="brand-mark">
+              <BookOpen size={15} />
+            </div>
             <span className="brand-name">CloudDesk</span>
           </span>
           <button
@@ -1208,7 +1199,7 @@ export default function App() {
                   ? "Drop your file here"
                   : "Drag & drop PDF or DOCX"}
               </strong>
-              <span>or click to browse · max 10 MB</span>
+              <span>or click to browse, max 10 MB</span>
             </div>
           </div>
 
@@ -1323,7 +1314,7 @@ export default function App() {
                           disabled={busy}
                           onClick={() => handleSummarize(doc)}
                         >
-                          <Sparkles size={12} />
+                          <AlignLeft size={12} />
                           Summarise
                         </button>
                         <button
@@ -1412,24 +1403,22 @@ export default function App() {
           {messages.length === 0 ? (
             <div className="welcome-screen">
               <div className="welcome-badge">
-                <Sparkles size={24} />
+                <BookOpen size={20} />
               </div>
-              <h2>Ask your documents anything</h2>
+              <h2>Ask about your notes</h2>
               <p>
-                CloudDesk searches all of your ready PDF and DOCX files
-                automatically and cites every source with its page or section.
-                Try a sample question below:
+                CloudDesk searches all of your ready PDF and DOCX files and shows
+                the page or section behind every answer.
               </p>
               <div className="sample-grid">
                 {SAMPLE_QUESTIONS.map((sample) => (
                   <button
-                    key={sample.label}
+                    key={sample}
                     type="button"
                     className="sample-chip"
-                    onClick={() => submitQuestion(sample.prompt)}
+                    onClick={() => submitQuestion(sample)}
                   >
-                    <span>{sample.label}</span>
-                    {sample.prompt}
+                    {sample}
                   </button>
                 ))}
               </div>
