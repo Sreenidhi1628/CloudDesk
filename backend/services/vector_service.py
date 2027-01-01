@@ -1,258 +1,227 @@
-"""ChromaDB vector storage wrapper for CloudDesk.
+"""PostgreSQL + pgvector storage wrapper for CloudDesk.
 
-Uses a local persistent folder (backend/chroma_data/) with a single collection
-named 'clouddesk_chunks'.
+Replaces local ephemeral ChromaDB so document embeddings survive Render restarts
+and deploys permanently inside the existing Neon PostgreSQL database.
 
-By default, uses a lightweight pure-Python EmbeddingFunction (feature hashing
-with word tokens and character n-grams) so ChromaDB works reliably offline and
-on Windows machines where native Rust tokenizer DLLs may be blocked. In Phase 4+
-you can swap in Gemini embeddings by passing a different embedding_function.
+Uses Gemini embeddings (gemini-embedding-001, 768-dim) for both documents and
+questions, with strict per-user isolation on every query. When running against
+SQLite (local unit tests), falls back cleanly to exact in-Python cosine distance.
 """
 
-import hashlib
 import math
-from pathlib import Path
-import re
-from typing import Any, Optional
+from typing import Callable, Optional
 
-COLLECTION_NAME = "clouddesk_chunks"
-DEFAULT_CHROMA_DIR = Path(__file__).resolve().parent.parent / "chroma_data"
-EMBEDDING_DIM = 384
+from sqlalchemy.orm import Session, sessionmaker
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
-_STOPWORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "by", "do", "for", "from",
-    "has", "have", "how", "in", "is", "it", "of", "on", "or", "that", "the",
-    "this", "to", "was", "what", "when", "where", "which", "who", "will", "with",
-}
+from services import db as db_mod
+from services.db import Document, DocumentChunk
+from services.embedding_service import embedding_service
 
 
-class LocalTextEmbeddingFunction:
-    """Pure-Python deterministic embedding using word + character n-gram hashing."""
-
-    def __init__(self, dim: int = EMBEDDING_DIM):
-        self.dim = dim
-
-    @staticmethod
-    def name() -> str:
-        return "clouddesk_local_hash"
-
-    def get_config(self) -> dict:
-        return {"dim": self.dim}
-
-    @staticmethod
-    def build_from_config(config: dict) -> "LocalTextEmbeddingFunction":
-        return LocalTextEmbeddingFunction(dim=int(config.get("dim", EMBEDDING_DIM)))
-
-    def _embed_one(self, text: str) -> list[float]:
-        vec = [0.0] * self.dim
-        raw_tokens = _TOKEN_RE.findall(text.lower())
-        tokens = [t for t in raw_tokens if t not in _STOPWORDS] or raw_tokens
-
-        features: list[tuple[str, float]] = []
-        for tok in tokens:
-            # Word unigrams carry stronger semantic weight
-            features.append((f"w:{tok}", 2.0))
-            # Short character n-grams help match plural/tense variants
-            if len(tok) >= 4:
-                for i in range(len(tok) - 2):
-                    features.append((f"c:{tok[i:i+3]}", 0.5))
-
-        for feat, weight in features:
-            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
-            idx = int.from_bytes(digest[:4], "little") % self.dim
-            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-            vec[idx] += sign * weight
-
-        norm = math.sqrt(sum(v * v for v in vec))
-        if norm > 0.0:
-            vec = [v / norm for v in vec]
-        return vec
-
-    def __call__(self, input: list[str]) -> list[list[float]]:
-        return [self._embed_one(doc) for doc in input]
-
-    def embed_query(self, input: list[str]) -> list[list[float]]:
-        """Embed query text using the exact same method as documents (required by ChromaDB 1.5.9)."""
-        return self.__call__(input)
-
-    def embed_with_retries(self, input: list[str], **_retry_kwargs: Any) -> list[list[float]]:
-        return self.__call__(input)
-
-    def default_space(self) -> str:
-        return "cosine"
-
-    def supported_spaces(self) -> list[str]:
-        return ["cosine", "l2", "ip"]
-
-    def validate_config_update(self, old_config: dict, new_config: dict) -> None:
-        return
-
-    @staticmethod
-    def validate_config(config: dict) -> None:
-        return
-
-    def is_legacy(self) -> bool:
-        return False
+def _cosine_distance(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 1.0
+    return max(0.0, min(2.0, 1.0 - (dot / (na * nb))))
 
 
-class VectorStore:
-    """Simple wrapper around a persistent ChromaDB collection (lazy-loaded)."""
+def _location_label(page_number: Optional[int], section_title: Optional[str]) -> str:
+    if page_number and page_number > 0:
+        return f"Page {page_number}"
+    if section_title:
+        return f"Section: {section_title}"
+    return "Document"
+
+
+class PgVectorStore:
+    """Persistent vector store backed by PostgreSQL + pgvector (document_chunks)."""
 
     def __init__(
         self,
-        persist_dir: Path = DEFAULT_CHROMA_DIR,
-        collection_name: str = COLLECTION_NAME,
-        embedding_function: Optional[Any] = None,
+        session_factory: Optional[Callable[[], Session]] = None,
+        embed_documents_fn: Optional[Callable[[list[str]], list[list[float]]]] = None,
+        embed_query_fn: Optional[Callable[[str], list[float]]] = None,
     ):
-        self.persist_dir = Path(persist_dir)
-        self.persist_dir.mkdir(parents=True, exist_ok=True)
-        self.collection_name = collection_name
-        self.embedding_function = embedding_function or LocalTextEmbeddingFunction()
-        self.client = None
-        self._collection = None
+        self._session_factory = session_factory
+        self._embed_documents_fn = embed_documents_fn
+        self._embed_query_fn = embed_query_fn
 
     @property
     def is_initialized(self) -> bool:
-        return self._collection is not None
+        return True
 
-    @property
-    def collection(self):
-        if self._collection is None:
-            # Lazy-import chromadb so server startup and login stay fast
-            import chromadb
+    def _get_session(self) -> Session:
+        if self._session_factory is not None:
+            return self._session_factory()
+        engine = db_mod.get_engine()
+        return sessionmaker(autocommit=False, autoflush=False, bind=engine)()
 
-            self.client = chromadb.PersistentClient(path=str(self.persist_dir))
-            self._collection = self.client.get_or_create_collection(
-                name=self.collection_name,
-                metadata={"hnsw:space": "cosine"},
-                embedding_function=self.embedding_function,
-            )
-        return self._collection
+    def _embed_docs(self, texts: list[str]) -> list[list[float]]:
+        fn = self._embed_documents_fn or embedding_service.embed_documents
+        return fn(texts)
 
-    def add_chunks(self, chunks: list[dict], user_id: str = "") -> None:
-        """Store chunk texts, IDs, and citation metadata in ChromaDB."""
+    def _embed_query(self, query: str) -> list[float]:
+        fn = self._embed_query_fn or embedding_service.embed_query
+        return fn(query)
+
+    def add_chunks(self, chunks: list[dict], user_id: str = "", replace_existing: bool = True) -> int:
+        """Embed ALL chunks first, then atomically save them in PostgreSQL.
+
+        If embedding fails mid-way, nothing partial is written to the database.
+        """
         if not chunks:
-            return
+            return 0
 
-        ids = [chunk["chroma_id"] for chunk in chunks]
-        documents = [chunk["text"] for chunk in chunks]
-        metadatas = [
-            {
-                "user_id": str(chunk.get("user_id", user_id) or ""),
-                "document_id": chunk["document_id"],
-                "file_name": chunk["file_name"],
-                "file_type": chunk["file_type"],
-                "chunk_index": int(chunk["chunk_index"]),
-                # ChromaDB metadata does not allow None, so use 0 for DOCX page_number
-                "page_number": int(chunk["page_number"]) if chunk["page_number"] is not None else 0,
-                "section_title": str(chunk["section_title"] or ""),
-                "location": chunk["location"],
-            }
-            for chunk in chunks
-        ]
+        texts = [c["text"] for c in chunks]
+        vectors = self._embed_docs(texts)
+        if len(vectors) != len(chunks):
+            raise RuntimeError("Embedding count mismatch; aborting chunk save.")
 
-        self.collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
+        document_id = chunks[0]["document_id"]
+        with self._get_session() as session:
+            try:
+                if replace_existing:
+                    session.query(DocumentChunk).filter(
+                        DocumentChunk.document_id == document_id
+                    ).delete(synchronize_session=False)
+
+                for chunk, vec in zip(chunks, vectors):
+                    session.add(
+                        DocumentChunk(
+                            document_id=chunk["document_id"],
+                            user_id=str(chunk.get("user_id") or user_id or "") or None,
+                            chroma_id=chunk["chroma_id"],
+                            chunk_index=int(chunk["chunk_index"]),
+                            page_number=chunk.get("page_number"),
+                            section_title=(chunk.get("section_title") or None),
+                            content_preview=chunk["text"],
+                            embedding=vec,
+                        )
+                    )
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+        return len(chunks)
 
     def delete_document_chunks(self, document_id: str) -> None:
-        """Delete all vectors belonging to a specific document."""
-        self.collection.delete(where={"document_id": document_id})
+        """Delete all stored chunks and embeddings for a document."""
+        with self._get_session() as session:
+            session.query(DocumentChunk).filter(
+                DocumentChunk.document_id == document_id
+            ).delete(synchronize_session=False)
+            session.commit()
 
     def get_document_chunks(self, document_id: str, user_id: Optional[str] = None) -> list[dict]:
-        """Fetch all chunks for a document ordered by chunk_index."""
-        where_filter: dict = {"document_id": document_id}
-        if user_id:
-            where_filter = {"$and": [{"document_id": document_id}, {"user_id": user_id}]}
-
-        result = self.collection.get(
-            where=where_filter,
-            include=["documents", "metadatas"],
-        )
-
-        items: list[dict] = []
-        ids = result.get("ids") or []
-        docs = result.get("documents") or []
-        metas = result.get("metadatas") or []
-
-        for chroma_id, text, meta in zip(ids, docs, metas):
-            items.append(
-                {
-                    "chroma_id": chroma_id,
-                    "document_id": meta["document_id"],
-                    "file_name": meta["file_name"],
-                    "file_type": meta["file_type"],
-                    "chunk_index": meta["chunk_index"],
-                    "page_number": meta["page_number"] if meta["page_number"] > 0 else None,
-                    "section_title": meta["section_title"],
-                    "location": meta["location"],
-                    "text": text,
-                }
+        """Fetch all indexed chunks for a document ordered by chunk_index."""
+        with self._get_session() as session:
+            query = (
+                session.query(DocumentChunk, Document.file_name, Document.file_type)
+                .join(Document, Document.id == DocumentChunk.document_id)
+                .filter(DocumentChunk.document_id == document_id)
             )
+            if user_id:
+                query = query.filter(Document.user_id == user_id)
+            rows = query.order_by(DocumentChunk.chunk_index.asc()).all()
 
-        items.sort(key=lambda c: c["chunk_index"])
-        return items
+            return [
+                {
+                    "chroma_id": ch.chroma_id,
+                    "document_id": ch.document_id,
+                    "file_name": file_name,
+                    "file_type": file_type,
+                    "chunk_index": ch.chunk_index,
+                    "page_number": ch.page_number,
+                    "section_title": ch.section_title or "",
+                    "location": _location_label(ch.page_number, ch.section_title),
+                    "text": ch.content_preview,
+                }
+                for ch, file_name, file_type in rows
+            ]
 
     def search_chunks(
         self,
         query: str,
-        top_k: int = 5,
+        top_k: int = 8,
         document_ids: Optional[list[str]] = None,
         user_id: Optional[str] = None,
+        query_vector: Optional[list[float]] = None,
     ) -> list[dict]:
-        """Search ChromaDB for chunks most relevant to the query."""
-        total = self.collection.count()
-        if total == 0:
-            return []
+        """Search indexed chunks by cosine distance using pgvector (or Python on SQLite)."""
+        qvec = query_vector if query_vector is not None else self._embed_query(query)
 
-        clauses: list[dict] = []
-        if user_id:
-            clauses.append({"user_id": user_id})
-        if document_ids:
-            if len(document_ids) == 1:
-                clauses.append({"document_id": document_ids[0]})
-            else:
-                clauses.append({"document_id": {"$in": document_ids}})
+        with self._get_session() as session:
+            bind = session.get_bind()
+            is_pg = bind is not None and bind.dialect.name == "postgresql"
 
-        where_filter = None
-        if len(clauses) == 1:
-            where_filter = clauses[0]
-        elif len(clauses) > 1:
-            where_filter = {"$and": clauses}
+            if is_pg:
+                dist_expr = DocumentChunk.embedding.cosine_distance(qvec).label("distance")
+                q = (
+                    session.query(
+                        DocumentChunk,
+                        Document.file_name,
+                        Document.file_type,
+                        dist_expr,
+                    )
+                    .join(Document, Document.id == DocumentChunk.document_id)
+                    .filter(DocumentChunk.embedding.isnot(None))
+                    .filter(Document.status == "ready")
+                )
+                if user_id:
+                    q = q.filter(Document.user_id == user_id)
+                if document_ids:
+                    q = q.filter(DocumentChunk.document_id.in_(document_ids))
 
-        n_results = min(top_k, total)
-        query_kwargs = {
-            "query_texts": [query],
-            "n_results": n_results,
-            "include": ["documents", "metadatas", "distances"],
-        }
-        if where_filter:
-            query_kwargs["where"] = where_filter
+                rows = q.order_by(dist_expr.asc()).limit(top_k).all()
+                return [
+                    {
+                        "chroma_id": ch.chroma_id,
+                        "document_id": ch.document_id,
+                        "file_name": file_name,
+                        "file_type": file_type,
+                        "chunk_index": ch.chunk_index,
+                        "page_number": ch.page_number,
+                        "section_title": ch.section_title or "",
+                        "location": _location_label(ch.page_number, ch.section_title),
+                        "text": ch.content_preview,
+                        "distance": float(distance),
+                    }
+                    for ch, file_name, file_type, distance in rows
+                ]
 
-        result = self.collection.query(**query_kwargs)
-
-        ids = (result.get("ids") or [[]])[0]
-        docs = (result.get("documents") or [[]])[0]
-        metas = (result.get("metadatas") or [[]])[0]
-        distances = (result.get("distances") or [[]])[0]
-
-        matches: list[dict] = []
-        for chroma_id, text, meta, distance in zip(ids, docs, metas, distances):
-            matches.append(
-                {
-                    "chroma_id": chroma_id,
-                    "document_id": meta["document_id"],
-                    "file_name": meta["file_name"],
-                    "file_type": meta["file_type"],
-                    "chunk_index": meta["chunk_index"],
-                    "page_number": meta["page_number"] if meta["page_number"] > 0 else None,
-                    "section_title": meta["section_title"],
-                    "location": meta["location"],
-                    "text": text,
-                    "distance": float(distance),
-                }
+            # SQLite fallback for local automated unit tests
+            q = (
+                session.query(DocumentChunk, Document.file_name, Document.file_type)
+                .join(Document, Document.id == DocumentChunk.document_id)
+                .filter(DocumentChunk.embedding.isnot(None))
+                .filter(Document.status == "ready")
             )
+            if user_id:
+                q = q.filter(Document.user_id == user_id)
+            if document_ids:
+                q = q.filter(DocumentChunk.document_id.in_(document_ids))
 
-        return matches
+            scored: list[dict] = []
+            for ch, file_name, file_type in q.all():
+                dist = _cosine_distance(qvec, ch.embedding)
+                scored.append(
+                    {
+                        "chroma_id": ch.chroma_id,
+                        "document_id": ch.document_id,
+                        "file_name": file_name,
+                        "file_type": file_type,
+                        "chunk_index": ch.chunk_index,
+                        "page_number": ch.page_number,
+                        "section_title": ch.section_title or "",
+                        "location": _location_label(ch.page_number, ch.section_title),
+                        "text": ch.content_preview,
+                        "distance": float(dist),
+                    }
+                )
+            scored.sort(key=lambda item: item["distance"])
+            return scored[:top_k]
 
     def search_chunks_balanced(
         self,
@@ -261,28 +230,20 @@ class VectorStore:
         per_doc_limit: int = 2,
         document_ids: Optional[list[str]] = None,
         user_id: Optional[str] = None,
+        query_vector: Optional[list[float]] = None,
     ) -> list[dict]:
-        """Search across documents while preventing one large document from crowding out others.
-
-        Over-fetches candidate chunks, keeps up to ``per_doc_limit`` best chunks per
-        document in the first pass, then fills any remaining slots up to ``top_k``
-        with the next-best chunks overall.
-        """
-        total = self.collection.count()
-        if total == 0:
-            return []
-
-        candidate_k = min(max(top_k * 4, 24), total)
+        """Search across documents while preventing one large document from crowding out others."""
+        candidate_k = max(top_k * 5, 32)
         candidates = self.search_chunks(
             query=query,
             top_k=candidate_k,
             document_ids=document_ids,
             user_id=user_id,
+            query_vector=query_vector,
         )
         if not candidates:
             return []
 
-        # Candidates are already ordered by distance (lowest / best first)
         selected: list[dict] = []
         overflow: list[dict] = []
         per_doc_counts: dict[str, int] = {}
@@ -296,11 +257,6 @@ class VectorStore:
             else:
                 overflow.append(chunk)
 
-            if len(selected) >= top_k:
-                break
-
-        # Keep balanced first-pass chunks ahead of overflow so one large document
-        # never pushes other relevant documents down out of the top slots.
         selected.sort(key=lambda c: c.get("distance", 0.0))
         if len(selected) < top_k:
             overflow.sort(key=lambda c: c.get("distance", 0.0))
@@ -309,11 +265,19 @@ class VectorStore:
                 if len(selected) >= top_k:
                     break
 
-        return selected
+        return selected[:top_k]
 
     def count(self) -> int:
-        """Return total number of stored chunks."""
-        return self.collection.count()
+        """Return total number of embedded chunks stored in PostgreSQL."""
+        try:
+            with self._get_session() as session:
+                return (
+                    session.query(DocumentChunk)
+                    .filter(DocumentChunk.embedding.isnot(None))
+                    .count()
+                )
+        except Exception:
+            return 0
 
 
-vector_store = VectorStore()
+vector_store = PgVectorStore()

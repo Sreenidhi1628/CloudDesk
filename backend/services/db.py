@@ -24,6 +24,36 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.types import TypeDecorator
+
+from services.embedding_service import EMBEDDING_DIM
+
+try:
+    from pgvector.sqlalchemy import Vector as PGVector
+except ImportError:
+    PGVector = None
+
+
+class EmbeddingType(TypeDecorator):
+    """Stores pgvector(768) on PostgreSQL and JSON float list on SQLite (for tests)."""
+
+    impl = JSON
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql" and PGVector is not None:
+            return dialect.type_descriptor(PGVector(EMBEDDING_DIM))
+        return dialect.type_descriptor(JSON())
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        return [float(x) for x in value]
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return [float(x) for x in value]
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
@@ -98,11 +128,13 @@ class DocumentChunk(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     document_id: Mapped[str] = mapped_column(String(36), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     chroma_id: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     section_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     content_preview: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingType(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
@@ -171,9 +203,40 @@ def get_engine():
 
 
 def init_db() -> None:
-    """Create all CloudDesk tables if they do not already exist."""
+    """Create all CloudDesk tables and enable pgvector safely on PostgreSQL."""
     engine = get_engine()
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=engine)
+    # Non-destructive upgrade for existing Neon tables created before pgvector migration
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE document_chunks "
+                    "ADD COLUMN IF NOT EXISTS user_id VARCHAR(36) REFERENCES users(id) ON DELETE CASCADE"
+                )
+            )
+            conn.execute(
+                text(
+                    f"ALTER TABLE document_chunks "
+                    f"ADD COLUMN IF NOT EXISTS embedding vector({EMBEDDING_DIM})"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_document_chunks_user_id "
+                    "ON document_chunks (user_id)"
+                )
+            )
+            # Backfill user_id from parent documents for any legacy rows
+            conn.execute(
+                text(
+                    "UPDATE document_chunks dc SET user_id = d.user_id "
+                    "FROM documents d WHERE dc.document_id = d.id AND dc.user_id IS NULL"
+                )
+            )
 
 
 def get_db() -> Generator[Session, None, None]:

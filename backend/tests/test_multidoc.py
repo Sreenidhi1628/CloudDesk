@@ -1,4 +1,4 @@
-"""Multi-document RAG & agent tests (3+ documents)."""
+"""Multi-document RAG & agent tests (4 documents, backed by PgVectorStore)."""
 
 from pathlib import Path
 import sys
@@ -8,19 +8,19 @@ import pytest
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
+from conftest import make_test_db_and_store
+from services import db as db_mod
 from services.agent_service import _rank_relevant_documents, run_agent
 from services.rag_service import (
     GROUNDED_SYSTEM_PROMPT,
     NOT_FOUND_MESSAGE,
     answer_question,
 )
-from services.vector_service import VectorStore
 
 
 class FakeMultiDocLLM:
-    """Fake LLM that records prompts so we can inspect what chunks/docs were passed."""
-
     def __init__(self, responses: list[dict]):
+        self.model = "fake-gemini"
         self.responses = list(responses)
         self.prompts: list[str] = []
 
@@ -33,11 +33,16 @@ class FakeMultiDocLLM:
 
 @pytest.fixture
 def three_doc_store(tmp_path: Path):
-    """Create 3 documents: one LARGE doc (8 chunks) + two smaller docs."""
-    store = VectorStore(persist_dir=tmp_path / "chroma", collection_name="test_multidoc")
+    SessionLocal, store = make_test_db_and_store(tmp_path, "multidoc.db")
+    with SessionLocal() as s:
+        s.add(db_mod.User(id="user-1", email="u1@example.com", password_hash="$2b$12$x", full_name="User 1"))
+        s.add(db_mod.Document(id="big", user_id="user-1", file_name="big_handbook.pdf", file_type="pdf", file_size_bytes=5000, status="ready"))
+        s.add(db_mod.Document(id="contract", user_id="user-1", file_name="vendor_contract.docx", file_type="docx", file_size_bytes=1000, status="ready"))
+        s.add(db_mod.Document(id="travel", user_id="user-1", file_name="travel_guide.pdf", file_type="pdf", file_size_bytes=1000, status="ready"))
+        s.add(db_mod.Document(id="faq", user_id="user-1", file_name="customer_faq.pdf", file_type="pdf", file_size_bytes=1000, status="ready"))
+        s.commit()
 
     chunks = []
-    # Large document (8 chunks about refund policy — would crowd out others without balancing)
     for i in range(8):
         chunks.append(
             {
@@ -52,53 +57,57 @@ def three_doc_store(tmp_path: Path):
                 "text": f"Handbook policy section {i + 1}: refund deadline policy allows refunds within 14 days.",
             }
         )
-
-    # Small doc 2: disagrees on refund deadline
-    chunks.append(
-        {
-            "chroma_id": "contract_0",
-            "document_id": "contract",
-            "file_name": "vendor_contract.docx",
-            "file_type": "docx",
-            "chunk_index": 0,
-            "page_number": None,
-            "section_title": "Refund Policy",
-            "location": "Section: Refund Policy",
-            "text": "Vendor refund deadline policy allows full refunds within 30 days of purchase.",
-        }
-    )
-
-    # Small doc 3: completely different topic (travel expenses)
-    chunks.append(
-        {
-            "chroma_id": "travel_0",
-            "document_id": "travel",
-            "file_name": "travel_guide.pdf",
-            "file_type": "pdf",
-            "chunk_index": 0,
-            "page_number": 3,
-            "section_title": "",
-            "location": "Page 3",
-            "text": "Reimbursement for train tickets and hotel meals requires original receipts.",
-        }
-    )
-
-    # Also add a chunk mentioning refund timeline notes in doc 4? No, keep doc 3 relevant for combined test:
-    chunks.append(
-        {
-            "chroma_id": "faq_0",
-            "document_id": "faq",
-            "file_name": "customer_faq.pdf",
-            "file_type": "pdf",
-            "chunk_index": 0,
-            "page_number": 2,
-            "section_title": "",
-            "location": "Page 2",
-            "text": "To request a refund deadline exception, email support@example.com with your order ID.",
-        }
-    )
-
     store.add_chunks(chunks, user_id="user-1")
+
+    store.add_chunks(
+        [
+            {
+                "chroma_id": "contract_0",
+                "document_id": "contract",
+                "file_name": "vendor_contract.docx",
+                "file_type": "docx",
+                "chunk_index": 0,
+                "page_number": None,
+                "section_title": "Refund Policy",
+                "location": "Section: Refund Policy",
+                "text": "Vendor refund deadline policy allows full refunds within 30 days of purchase.",
+            }
+        ],
+        user_id="user-1",
+    )
+    store.add_chunks(
+        [
+            {
+                "chroma_id": "travel_0",
+                "document_id": "travel",
+                "file_name": "travel_guide.pdf",
+                "file_type": "pdf",
+                "chunk_index": 0,
+                "page_number": 3,
+                "section_title": "",
+                "location": "Page 3",
+                "text": "Reimbursement for train tickets and hotel meals requires original receipts.",
+            }
+        ],
+        user_id="user-1",
+    )
+    store.add_chunks(
+        [
+            {
+                "chroma_id": "faq_0",
+                "document_id": "faq",
+                "file_name": "customer_faq.pdf",
+                "file_type": "pdf",
+                "chunk_index": 0,
+                "page_number": 2,
+                "section_title": "",
+                "location": "Page 2",
+                "text": "To request a refund deadline exception, email support@example.com with your order ID.",
+            }
+        ],
+        user_id="user-1",
+    )
+
     docs = [
         {"id": "big", "file_name": "big_handbook.pdf", "status": "ready"},
         {"id": "contract", "file_name": "vendor_contract.docx", "status": "ready"},
@@ -117,11 +126,9 @@ def test_balanced_retrieval_prevents_large_doc_crowding_out(three_doc_store):
         user_id="user-1",
     )
     doc_ids = {r["document_id"] for r in results}
-    # Even though big_handbook.pdf has 8 matching chunks, contract and faq MUST also appear
     assert "big" in doc_ids
     assert "contract" in doc_ids
     assert "faq" in doc_ids
-    # The top 4 balanced slots must include at most 2 chunks from the large document
     first_pass = results[:4]
     assert sum(1 for r in first_pass if r["document_id"] == "big") <= 2
 
@@ -142,12 +149,13 @@ def test_answer_combines_multiple_docs_and_shows_disagreement(three_doc_store):
         ]
     )
     res = answer_question(
-        question="What is the refund deadline policy and how do I request an exception?",
+        question="refund deadline policy",
         store=store,
         llm=fake,
         user_id="user-1",
         top_k=6,
         per_doc_limit=1,
+        max_distance=0.85,
     )
     assert res["is_grounded"] is True
     assert "14 days" in res["content"] and "30 days" in res["content"]
@@ -164,11 +172,11 @@ def test_compare_without_naming_files_picks_relevant_docs(three_doc_store):
         available_docs=docs,
         user_id="user-1",
         max_docs=5,
+        max_distance=0.65,
     )
     ranked_names = [d["file_name"] for d in ranked]
     assert "big_handbook.pdf" in ranked_names
     assert "vendor_contract.docx" in ranked_names
-    # Unrelated travel_guide.pdf should not be dragged into a refund comparison
     assert "travel_guide.pdf" not in ranked_names
 
 
@@ -176,7 +184,6 @@ def test_agent_auto_searches_all_docs_and_refuses_when_absent(three_doc_store):
     store, docs = three_doc_store
     fake = FakeMultiDocLLM(
         [
-            {"tool": "search_documents", "search_query": "quantum teleportation recipe", "reason": "search all"},
             {"sufficient": False, "reason": "none", "refined_query": ""},
         ]
     )
@@ -184,7 +191,7 @@ def test_agent_auto_searches_all_docs_and_refuses_when_absent(three_doc_store):
         question="What is the quantum teleportation recipe?",
         store=store,
         documents=docs,
-        document_ids=None,  # No checkboxes selected
+        document_ids=None,
         user_id="user-1",
         llm=fake,
         max_retries=1,

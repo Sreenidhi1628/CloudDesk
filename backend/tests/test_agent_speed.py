@@ -10,21 +10,22 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from services.agent_service import MAX_SEARCH_RETRIES, run_agent
 from services.llm_service import LLMService, LLMTimeoutError
-from services.vector_service import LocalTextEmbeddingFunction
 
 
 class StubStore:
     def __init__(self, chunks: list[dict]):
         self.chunks = chunks
-        self.embedding_function = LocalTextEmbeddingFunction()
         self.search_calls = 0
 
-    def search_chunks_balanced(self, query: str, top_k: int = 8, per_doc_limit: int = 2, document_ids=None, user_id=None):
+    def _embed_query(self, query: str) -> list[float]:
+        return [1.0, 0.0, 0.0]
+
+    def search_chunks_balanced(self, query: str, top_k: int = 8, per_doc_limit: int = 2, document_ids=None, user_id=None, query_vector=None):
         self.search_calls += 1
         return self.chunks[:top_k]
 
-    def search_chunks(self, query: str, top_k: int = 8, document_ids=None, user_id=None):
-        return self.search_chunks_balanced(query, top_k=top_k, document_ids=document_ids, user_id=user_id)
+    def search_chunks(self, query: str, top_k: int = 8, document_ids=None, user_id=None, query_vector=None):
+        return self.search_chunks_balanced(query, top_k=top_k, document_ids=document_ids, user_id=user_id, query_vector=query_vector)
 
 
 class CountingFakeLLM:

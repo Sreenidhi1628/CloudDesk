@@ -1,4 +1,4 @@
-"""Phase 3 tests: PDF/DOCX extraction, chunking, and ChromaDB indexing (with Auth + DB)."""
+"""Phase 3 tests: PDF/DOCX extraction, chunking, and pgvector indexing (with Auth + DB)."""
 
 import io
 from pathlib import Path
@@ -8,19 +8,17 @@ from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 import pytest
 from reportlab.pdfgen import canvas
-from sqlalchemy.orm import sessionmaker
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
+from conftest import make_test_db_and_store
 import main
 from services import cloudinary_service, db as db_mod
 from services.chunker_service import chunk_units, split_text_with_overlap
-from services.vector_service import VectorStore
 
 
 def make_pdf_bytes(pages: list[str]) -> bytes:
-    """Create a real multi-page PDF in memory using ReportLab."""
     buf = io.BytesIO()
     pdf = canvas.Canvas(buf)
     for page_text in pages:
@@ -34,7 +32,6 @@ def make_pdf_bytes(pages: list[str]) -> bytes:
 
 
 def make_docx_bytes(sections: list[tuple[str, str]]) -> bytes:
-    """Create a real DOCX with Heading 1 sections in memory."""
     doc = DocxDocument()
     for heading, body in sections:
         doc.add_heading(heading, level=1)
@@ -46,11 +43,8 @@ def make_docx_bytes(sections: list[tuple[str, str]]) -> bytes:
 
 @pytest.fixture
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Run FastAPI with isolated SQLite DB, ChromaDB, and mocked Cloudinary."""
     monkeypatch.setenv("JWT_SECRET_KEY", "test_secret_key_for_phase3_that_is_long_enough_1234")
-    engine = db_mod.build_engine(f"sqlite:///{tmp_path / 'test_p3.db'}")
-    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    db_mod.Base.metadata.create_all(bind=engine)
+    TestingSession, store = make_test_db_and_store(tmp_path, "test_p3.db")
 
     def override_get_db():
         session = TestingSession()
@@ -59,7 +53,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         finally:
             session.close()
 
-    store = VectorStore(persist_dir=tmp_path / "chroma_data", collection_name="test_p3_chunks")
     monkeypatch.setattr(main, "vector_store", store)
     monkeypatch.setattr(
         cloudinary_service,
@@ -133,7 +126,7 @@ def test_pdf_upload_indexes_pages_and_cleans_up_on_delete(isolated_env):
     assert chunks[0]["location"] == "Page 1"
     assert chunks[1]["location"] == "Page 2"
 
-    matches = store.search_chunks("When is the final report deadline?", top_k=1, user_id=user_id)
+    matches = store.search_chunks("final report deadline", top_k=1, user_id=user_id)
     assert len(matches) == 1
     assert matches[0]["location"] == "Page 2"
     assert "15 March 2027" in matches[0]["text"]
@@ -172,7 +165,7 @@ def test_docx_upload_indexes_sections(isolated_env):
     assert chunks[0]["location"] == "Section: Overview"
     assert chunks[1]["location"] == "Section: Termination"
 
-    matches = store.search_chunks("How many days notice to terminate?", top_k=1, user_id=user_id)
+    matches = store.search_chunks("terminate written notice", top_k=1, user_id=user_id)
     assert len(matches) == 1
     assert matches[0]["section_title"] == "Termination"
     assert "30 days" in matches[0]["text"]

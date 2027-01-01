@@ -7,15 +7,15 @@ import sys
 from fastapi.testclient import TestClient
 import pytest
 from reportlab.pdfgen import canvas
-from sqlalchemy.orm import sessionmaker
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
+from conftest import make_test_db_and_store
 import main
 from services import cloudinary_service, db as db_mod
 from services.rag_service import NOT_FOUND_MESSAGE, build_citations
-from services.vector_service import VectorStore
+from services.vector_service import PgVectorStore
 
 
 def make_pdf_bytes(pages: list[str]) -> bytes:
@@ -34,9 +34,9 @@ def make_pdf_bytes(pages: list[str]) -> bytes:
 @pytest.fixture
 def rag_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test_secret_key_for_phase4_that_is_long_enough_1234")
-    engine = db_mod.build_engine(f"sqlite:///{tmp_path / 'test_p4.db'}")
-    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    db_mod.Base.metadata.create_all(bind=engine)
+    TestingSession, _ = make_test_db_and_store(tmp_path, "test_p4.db")
+    # Use real live Gemini embeddings so distance threshold (0.45) matches production
+    store = PgVectorStore(session_factory=TestingSession)
 
     def override_get_db():
         session = TestingSession()
@@ -45,7 +45,6 @@ def rag_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         finally:
             session.close()
 
-    store = VectorStore(persist_dir=tmp_path / "chroma_data", collection_name="test_rag")
     monkeypatch.setattr(main, "vector_store", store)
     monkeypatch.setattr(
         cloudinary_service,

@@ -22,7 +22,7 @@ from services.rag_service import (
     build_citations,
     format_sources,
 )
-from services.vector_service import VectorStore
+from services.vector_service import PgVectorStore as VectorStore
 
 logger = logging.getLogger("clouddesk.agent")
 
@@ -44,20 +44,14 @@ def _classify_intent_fast(question: str, available_docs: list[dict]) -> str:
     return "search_documents"
 
 
-def _timed_embed_ms(store: VectorStore, query: str) -> float:
-    """Measure embedding time for the query (in ms)."""
-    ef = getattr(store, "embedding_function", None)
-    if ef is None:
-        return 0.0
+def _embed_query_timed(store: VectorStore, query: str) -> tuple[Optional[list[float]], float]:
+    """Embed the query ONCE (when store supports _embed_query) and return (vector, ms)."""
+    embed_fn = getattr(store, "_embed_query", None)
+    if embed_fn is None:
+        return None, 0.0
     t0 = time.perf_counter()
-    try:
-        if hasattr(ef, "embed_query"):
-            ef.embed_query([query])
-        else:
-            ef([query])
-    except Exception:
-        return 0.0
-    return round((time.perf_counter() - t0) * 1000, 2)
+    qvec = embed_fn(query)
+    return qvec, round((time.perf_counter() - t0) * 1000, 2)
 
 
 def _timed_generate_json(
@@ -413,17 +407,20 @@ def _agentic_search_and_answer(
     collected: list[dict] = []
 
     for attempt in range(max_retries + 1):
-        embed_ms = _timed_embed_ms(store, query)
+        qvec, embed_ms = _embed_query_timed(store, query)
         embed_total_ms += embed_ms
 
         t_search = time.perf_counter()
-        matches = store.search_chunks_balanced(
-            query=query,
-            top_k=top_k,
-            per_doc_limit=per_doc_limit,
-            document_ids=document_ids,
-            user_id=user_id,
-        )
+        search_kwargs = {
+            "query": query,
+            "top_k": top_k,
+            "per_doc_limit": per_doc_limit,
+            "document_ids": document_ids,
+            "user_id": user_id,
+        }
+        if qvec is not None:
+            search_kwargs["query_vector"] = qvec
+        matches = store.search_chunks_balanced(**search_kwargs)
         search_ms = round((time.perf_counter() - t_search) * 1000, 2)
         search_total_ms += search_ms
 

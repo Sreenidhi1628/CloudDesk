@@ -459,16 +459,15 @@ def root() -> str:
     return HOME_PAGE_HTML
 
 
-@app.get("/api/v1/health", tags=["Health"], summary="Check API, database, Cloudinary, and ChromaDB health")
+@app.get("/api/v1/health", tags=["Health"], summary="Check API, database, Cloudinary, and pgvector health")
 def health_check() -> dict:
     db_ok = check_db_connection()
-    chroma_ready = bool(getattr(vector_store, "is_initialized", True))
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "connected" if db_ok else "unreachable",
         "cloudinary": "configured" if cloudinary_service.is_configured() else "not_configured",
-        "chromadb": "ready" if chroma_ready else "lazy",
-        "chromadb_chunks": vector_store.count() if chroma_ready else 0,
+        "vector_store": "pgvector",
+        "indexed_chunks": vector_store.count() if db_ok else 0,
     }
 
 
@@ -717,35 +716,7 @@ async def upload_document(
             detail=f"Cloud storage upload failed: {exc}",
         ) from exc
 
-    # 2. Extract text, chunk with page/section tags, and index into ChromaDB
-    page_count: Optional[int] = None
-    section_count: Optional[int] = None
-    chunk_count = 0
-    doc_status = "ready"
-    error_message: Optional[str] = None
-    chunks: list[dict] = []
-
-    try:
-        units, page_count, section_count = extract_document(temp_path, file_type)
-        if not units:
-            doc_status = "failed"
-            error_message = "No readable text found in this document (scanned image PDFs are not supported)."
-        else:
-            chunks = chunk_units(
-                units=units,
-                document_id=document_id,
-                file_name=original_name,
-                file_type=file_type,
-            )
-            vector_store.add_chunks(chunks, user_id=current_user.id)
-            chunk_count = len(chunks)
-    except Exception as exc:
-        doc_status = "failed"
-        error_message = f"Failed to extract or index document: {exc}"
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-    # 3. Persist metadata and chunk previews in PostgreSQL
+    # 2. Save document row first as 'processing' (marked 'ready' ONLY after ALL chunks are embedded)
     doc = Document(
         id=document_id,
         user_id=current_user.id,
@@ -755,24 +726,42 @@ async def upload_document(
         file_size_bytes=total_bytes,
         cloudinary_public_id=cloud_public_id,
         cloudinary_url=cloud_url,
-        page_count=page_count,
-        section_count=section_count,
-        chunk_count=chunk_count,
-        status=doc_status,
-        error_message=error_message,
+        page_count=None,
+        section_count=None,
+        chunk_count=0,
+        status="processing",
+        error_message=None,
     )
     db.add(doc)
-    for ch in chunks:
-        db.add(
-            DocumentChunk(
+    db.commit()
+    db.refresh(doc)
+
+    # 3. Extract text, chunk with page/section tags, embed with Gemini, and save atomically in pgvector
+    try:
+        units, page_count, section_count = extract_document(temp_path, file_type)
+        if not units:
+            doc.status = "failed"
+            doc.error_message = "No readable text found in this document (scanned image PDFs are not supported)."
+        else:
+            chunks = chunk_units(
+                units=units,
                 document_id=document_id,
-                chroma_id=ch["chroma_id"],
-                chunk_index=ch["chunk_index"],
-                page_number=ch["page_number"],
-                section_title=ch["section_title"] or None,
-                content_preview=ch["text"],
+                file_name=original_name,
+                file_type=file_type,
             )
-        )
+            saved_count = vector_store.add_chunks(chunks, user_id=current_user.id)
+            doc.page_count = page_count
+            doc.section_count = section_count
+            doc.chunk_count = saved_count
+            doc.status = "ready"
+            doc.error_message = None
+    except Exception as exc:
+        doc.status = "failed"
+        doc.chunk_count = 0
+        doc.error_message = f"Failed to extract or index document: {exc}"
+    finally:
+        temp_path.unlink(missing_ok=True)
+
     db.commit()
     db.refresh(doc)
     return _doc_dict(doc)

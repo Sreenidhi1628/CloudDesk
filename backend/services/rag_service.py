@@ -7,11 +7,12 @@ and page/section, and clearly refuse when the answer is not present.
 from typing import Optional
 
 from services.llm_service import LLMService, llm_service
-from services.vector_service import VectorStore
+from services.vector_service import PgVectorStore as VectorStore
 
 NOT_FOUND_MESSAGE = "I could not find this information in your uploaded documents."
-# Cosine distance threshold for LocalTextEmbeddingFunction (lower = more similar)
-MAX_COSINE_DISTANCE = 0.88
+# Calibrated cosine distance threshold for Gemini gemini-embedding-001 (768-dim)
+# Relevant matches are typically 0.15-0.40; unrelated questions are typically > 0.50
+MAX_COSINE_DISTANCE = 0.45
 
 GROUNDED_SYSTEM_PROMPT = """You are CloudDesk, a strict document question-answering assistant.
 
