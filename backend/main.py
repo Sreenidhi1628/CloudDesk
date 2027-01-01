@@ -7,9 +7,12 @@ every user sees only their own documents and answers.
 """
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -45,6 +48,7 @@ from services.db import (
     get_db,
     init_db,
 )
+from services.llm_service import LLMTimeoutError
 from services.parser_service import extract_document
 from services.rag_service import answer_question
 from services.vector_service import vector_store
@@ -922,6 +926,8 @@ def chat_with_documents(
             top_k=payload.top_k,
         )
         return {"question": payload.question, **result}
+    except LLMTimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except Exception as exc:
@@ -950,6 +956,8 @@ def agent_chat(
                 max_retries=payload.max_retries,
             ),
         }
+    except LLMTimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except Exception as exc:

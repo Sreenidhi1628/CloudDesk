@@ -4,19 +4,27 @@ Reads GEMINI_API_KEY and GEMINI_MODEL from backend/.env. Never hardcodes secrets
 """
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import time
 from typing import Optional
 
 from dotenv import load_dotenv
+
+logger = logging.getLogger("clouddesk.llm")
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
 
 DEFAULT_MODEL = "gemini-helium"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_TIMEOUT_MS = 30000
+DEFAULT_TIMEOUT_MS = 20000  # 20 seconds per call
+
+
+class LLMTimeoutError(TimeoutError):
+    """Raised when the Gemini API exceeds the configured timeout."""
 
 
 class LLMService:
@@ -76,21 +84,31 @@ class LLMService:
             if json_mode:
                 config_kwargs["response_mime_type"] = "application/json"
 
+            t0 = time.perf_counter()
             try:
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
                     config=types.GenerateContentConfig(**config_kwargs),
                 )
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                logger.info("gemini_call model=%s ms=%.1f status=ok", model_name, elapsed_ms)
                 return (response.text or "").strip()
             except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000
                 msg = str(exc)
                 last_err = exc
-                if any(code in msg for code in ("503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED", "429")):
+                logger.warning("gemini_call model=%s ms=%.1f status=error err=%s", model_name, elapsed_ms, type(exc).__name__)
+                if any(code in msg for code in ("503", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED", "429", "Timeout", "timeout")):
                     continue
                 raise
 
         if last_err is not None:
+            msg = str(last_err)
+            if any(code in msg for code in ("504", "DEADLINE_EXCEEDED", "Timeout", "timeout")) or isinstance(last_err, TimeoutError):
+                raise LLMTimeoutError(
+                    "The AI took too long to respond. Please try again in a moment."
+                ) from last_err
             raise last_err
         return ""
 

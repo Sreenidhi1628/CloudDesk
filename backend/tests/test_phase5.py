@@ -70,13 +70,11 @@ def seeded_store(tmp_path: Path):
 
 def test_agent_retries_are_capped_at_max_retries(seeded_store):
     store, docs = seeded_store
-    # Plan -> check1 (insufficient, retry 1) -> check2 (insufficient, retry 2) -> check3 (stop) -> final answer
+    # Attempt 1 (not found) -> retry refine (retry 1) -> Attempt 2 (found)
     fake = FakeLLM(
         [
-            {"tool": "search_documents", "search_query": "fee", "reason": "user asked about fee"},
-            {"sufficient": False, "reason": "need more detail", "refined_query": "monthly fee"},
-            {"sufficient": False, "reason": "still unsure", "refined_query": "pricing notice"},
-            {"sufficient": False, "reason": "giving up", "refined_query": "anything else"},
+            {"found": False, "answer": "", "cited_ids": []},
+            {"sufficient": False, "reason": "need more detail", "refined_query": "Vendor A monthly fee"},
             {"found": True, "answer": "Vendor A charges $1000.", "cited_ids": ["C1"]},
         ]
     )

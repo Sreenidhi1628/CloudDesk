@@ -8,8 +8,10 @@ limit) plus four focused tools:
   4. compare_documents  - similarities, differences, and citations across 2-5 docs
 """
 
+import logging
 from pathlib import Path
 import re
+import time
 from typing import Optional
 
 from services.llm_service import LLMService, llm_service
@@ -22,7 +24,62 @@ from services.rag_service import (
 )
 from services.vector_service import VectorStore
 
-MAX_SEARCH_RETRIES = 2
+logger = logging.getLogger("clouddesk.agent")
+
+MAX_SEARCH_RETRIES = 1
+
+_SUMMARIZE_RE = re.compile(r"\b(summari[sz]e|summary|overview|tl;?dr|brief)\b", re.IGNORECASE)
+_EXTRACT_RE = re.compile(r"\b(extract|list all|key info|key facts|key details)\b", re.IGNORECASE)
+_COMPARE_RE = re.compile(r"\b(compare|comparison|difference|differences|similarities|versus|\bvs\.?)\b", re.IGNORECASE)
+
+
+def _classify_intent_fast(question: str, available_docs: list[dict]) -> str:
+    """Instant 0 ms intent check so simple Q&A skips an extra Gemini planner call."""
+    if _COMPARE_RE.search(question) and len(available_docs) >= 2:
+        return "compare_documents"
+    if _SUMMARIZE_RE.search(question) and len(available_docs) >= 1:
+        return "summarize_document"
+    if _EXTRACT_RE.search(question) and len(available_docs) >= 1:
+        return "extract_key_info"
+    return "search_documents"
+
+
+def _timed_embed_ms(store: VectorStore, query: str) -> float:
+    """Measure embedding time for the query (in ms)."""
+    ef = getattr(store, "embedding_function", None)
+    if ef is None:
+        return 0.0
+    t0 = time.perf_counter()
+    try:
+        if hasattr(ef, "embed_query"):
+            ef.embed_query([query])
+        else:
+            ef([query])
+    except Exception:
+        return 0.0
+    return round((time.perf_counter() - t0) * 1000, 2)
+
+
+def _timed_generate_json(
+    llm_client: LLMService,
+    prompt: str,
+    system_instruction: str,
+    stage: str,
+    llm_calls: list[dict],
+) -> dict:
+    """Call Gemini and record how long this stage took."""
+    t0 = time.perf_counter()
+    result = llm_client.generate_json(prompt, system_instruction=system_instruction)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    llm_calls.append(
+        {
+            "stage": stage,
+            "model": getattr(llm_client, "model", "unknown"),
+            "ms": elapsed_ms,
+        }
+    )
+    logger.info("agent_llm_call stage=%s model=%s ms=%.1f", stage, getattr(llm_client, "model", "unknown"), elapsed_ms)
+    return result
 
 PLANNER_SYSTEM_PROMPT = """You are the planning module of CloudDesk, an agentic document assistant.
 Given the user's request and available documents, choose the single best tool:
@@ -345,12 +402,21 @@ def _agentic_search_and_answer(
     per_doc_limit: int = 2,
     max_retries: int = MAX_SEARCH_RETRIES,
 ) -> dict:
-    """Search -> Check -> Retry loop (bounded by max_retries) across all matching documents."""
+    """Fast-path 1 search + 1 Gemini call for simple questions; retry only if needed."""
+    t_total = time.perf_counter()
     steps: list[dict] = []
+    llm_calls: list[dict] = []
+    embed_total_ms = 0.0
+    search_total_ms = 0.0
+    retries_used = 0
     query = initial_query or question
     collected: list[dict] = []
 
     for attempt in range(max_retries + 1):
+        embed_ms = _timed_embed_ms(store, query)
+        embed_total_ms += embed_ms
+
+        t_search = time.perf_counter()
         matches = store.search_chunks_balanced(
             query=query,
             top_k=top_k,
@@ -358,6 +424,9 @@ def _agentic_search_and_answer(
             document_ids=document_ids,
             user_id=user_id,
         )
+        search_ms = round((time.perf_counter() - t_search) * 1000, 2)
+        search_total_ms += search_ms
+
         relevant = [m for m in matches if m["distance"] <= MAX_COSINE_DISTANCE]
         collected = _dedupe_chunks(collected + relevant)
 
@@ -366,86 +435,82 @@ def _agentic_search_and_answer(
                 "step": f"search_attempt_{attempt + 1}",
                 "query": query,
                 "matches_found": len(relevant),
+                "embed_ms": embed_ms,
+                "search_ms": search_ms,
             }
         )
 
-        if not collected:
-            # No close chunks yet — ask planner to refine query if retries remain
-            if attempt < max_retries:
-                rewrite = llm_client.generate_json(
-                    f"Question: {question}\nPrevious search query returned no matches: {query}\nSuggest better keywords.",
-                    system_instruction=CHECK_RELEVANCE_PROMPT,
-                )
-                refined = str(rewrite.get("refined_query") or "").strip()
-                if refined and refined.lower() != query.lower():
-                    steps.append({"step": "retry_refine", "refined_query": refined})
-                    query = refined
-                    continue
-            break
+        # Fast path: if we already have relevant chunks, skip the extra relevance-check LLM call!
+        if collected:
+            final_chunks = collected[:top_k]
+            context_text, tag_map = format_sources(final_chunks)
+            answer_data = _timed_generate_json(
+                llm_client,
+                f"SOURCES:\n{context_text}\n\nUSER QUESTION: {question}",
+                system_instruction=GROUNDED_SYSTEM_PROMPT,
+                stage=f"answer_attempt_{attempt + 1}",
+                llm_calls=llm_calls,
+            )
+            found = bool(answer_data.get("found", False))
+            answer = str(answer_data.get("answer") or "").strip()
+            citations = build_citations(answer_data.get("cited_ids") or [], tag_map)
 
-        # Check if the retrieved chunks are actually sufficient to answer
-        context_text, _ = format_sources(collected[:top_k])
-        check = llm_client.generate_json(
-            f"QUESTION: {question}\n\nRETRIEVED CHUNKS:\n{context_text}",
-            system_instruction=CHECK_RELEVANCE_PROMPT,
-        )
-        sufficient = bool(check.get("sufficient", False))
-        steps.append(
-            {
-                "step": f"check_attempt_{attempt + 1}",
-                "sufficient": sufficient,
-                "reason": str(check.get("reason") or ""),
-            }
-        )
+            if found and answer and citations:
+                total_ms = round((time.perf_counter() - t_total) * 1000, 1)
+                timings = {
+                    "embed_ms": round(embed_total_ms, 2),
+                    "search_ms": round(search_total_ms, 2),
+                    "llm_calls": llm_calls,
+                    "llm_total_ms": round(sum(c["ms"] for c in llm_calls), 1),
+                    "retries_used": retries_used,
+                    "total_ms": total_ms,
+                }
+                logger.info("agent_timing tool=search_documents %s", timings)
+                return {
+                    "tool_used": "search_documents",
+                    "content": answer,
+                    "is_grounded": True,
+                    "citations": citations,
+                    "steps": steps,
+                    "retries_used": retries_used,
+                    "timings": timings,
+                }
 
-        if sufficient:
-            break
-
+        # No answer yet — only retry (capped by max_retries) to refine keywords once
         if attempt < max_retries:
-            refined = str(check.get("refined_query") or "").strip()
+            rewrite = _timed_generate_json(
+                llm_client,
+                f"Question: {question}\nPrevious search query returned insufficient matches: {query}\nSuggest better keywords.",
+                system_instruction=CHECK_RELEVANCE_PROMPT,
+                stage=f"retry_refine_{attempt + 1}",
+                llm_calls=llm_calls,
+            )
+            refined = str(rewrite.get("refined_query") or "").strip()
             if refined and refined.lower() != query.lower():
-                steps.append({"step": "retry_refine", "refined_query": refined})
+                retries_used += 1
+                steps.append({"step": f"retry_refine_{retries_used}", "refined_query": refined})
                 query = refined
                 continue
         break
 
-    if not collected:
-        return {
-            "tool_used": "search_documents",
-            "content": NOT_FOUND_MESSAGE,
-            "is_grounded": False,
-            "citations": [],
-            "steps": steps,
-            "retries_used": max(0, sum(1 for s in steps if s["step"].startswith("retry_"))),
-        }
-
-    final_chunks = collected[:top_k]
-    context_text, tag_map = format_sources(final_chunks)
-    answer_data = llm_client.generate_json(
-        f"SOURCES:\n{context_text}\n\nUSER QUESTION: {question}",
-        system_instruction=GROUNDED_SYSTEM_PROMPT,
-    )
-    found = bool(answer_data.get("found", False))
-    answer = str(answer_data.get("answer") or "").strip()
-    citations = build_citations(answer_data.get("cited_ids") or [], tag_map)
-
-    if not found or not answer or not citations:
-        return {
-            "tool_used": "search_documents",
-            "content": NOT_FOUND_MESSAGE,
-            "is_grounded": False,
-            "citations": [],
-            "steps": steps,
-            "retries_used": max(0, sum(1 for s in steps if s["step"].startswith("retry_"))),
-        }
-
+    total_ms = round((time.perf_counter() - t_total) * 1000, 1)
+    timings = {
+        "embed_ms": round(embed_total_ms, 2),
+        "search_ms": round(search_total_ms, 2),
+        "llm_calls": llm_calls,
+        "llm_total_ms": round(sum(c["ms"] for c in llm_calls), 1),
+        "retries_used": retries_used,
+        "total_ms": total_ms,
+    }
+    logger.info("agent_timing tool=search_documents grounded=false %s", timings)
     return {
         "tool_used": "search_documents",
-        "content": answer,
-        "is_grounded": True,
-        "citations": citations,
+        "content": NOT_FOUND_MESSAGE,
+        "is_grounded": False,
+        "citations": [],
         "steps": steps,
-        "retries_used": max(0, sum(1 for s in steps if s["step"].startswith("retry_"))),
+        "retries_used": retries_used,
+        "timings": timings,
     }
 
 
@@ -458,22 +523,21 @@ def run_agent(
     llm: Optional[LLMService] = None,
     max_retries: int = MAX_SEARCH_RETRIES,
 ) -> dict:
-    """Plan which tool to run, execute it, check results, and return trace steps."""
+    """Plan fast (0 ms heuristic), search, answer with 1 Gemini call, retry only if needed."""
     llm_client = llm or llm_service
     available_docs = [
         d for d in documents if (not document_ids or d["id"] in document_ids) and d.get("status") == "ready"
     ]
-    doc_list_text = "\n".join(f"- {d['file_name']} (id={d['id']})" for d in available_docs) or "None"
 
-    plan = llm_client.generate_json(
-        f"USER REQUEST: {question}\n\nAVAILABLE DOCUMENTS:\n{doc_list_text}",
-        system_instruction=PLANNER_SYSTEM_PROMPT,
-    )
-    tool = str(plan.get("tool") or "search_documents").strip()
-    search_query = str(plan.get("search_query") or question).strip()
-    reason = str(plan.get("reason") or "")
-
-    plan_step = {"step": "plan", "tool": tool, "search_query": search_query, "reason": reason}
+    # Instant 0 ms intent classification — avoids a slow extra Gemini planner call!
+    tool = _classify_intent_fast(question, available_docs)
+    search_query = question
+    plan_step = {
+        "step": "plan",
+        "tool": tool,
+        "search_query": search_query,
+        "reason": "fast keyword intent classification (0 ms)",
+    }
 
     if tool == "summarize_document" and len(available_docs) >= 1:
         ranked = (
@@ -482,8 +546,12 @@ def run_agent(
             else _rank_relevant_documents(question, store, available_docs, user_id=user_id, max_docs=1)
         )
         if len(ranked) == 1:
+            t0 = time.perf_counter()
             target_doc = ranked[0]
             res = summarize_document(target_doc["id"], store=store, user_id=user_id, llm=llm_client)
+            total_ms = round((time.perf_counter() - t0) * 1000, 1)
+            timings = {"embed_ms": 0.0, "search_ms": 0.0, "llm_calls": [{"stage": "summarize", "ms": total_ms}], "llm_total_ms": total_ms, "retries_used": 0, "total_ms": total_ms}
+            logger.info("agent_timing tool=summarize_document %s", timings)
             return {
                 "tool_used": "summarize_document",
                 "content": res["summary"],
@@ -495,6 +563,7 @@ def run_agent(
                     {"step": "execute", "tool": "summarize_document", "document": target_doc["file_name"]},
                 ],
                 "retries_used": 0,
+                "timings": timings,
             }
 
     if tool == "extract_key_info" and len(available_docs) >= 1:
@@ -504,8 +573,12 @@ def run_agent(
             else _rank_relevant_documents(question, store, available_docs, user_id=user_id, max_docs=1)
         )
         if len(ranked) == 1:
+            t0 = time.perf_counter()
             target_doc = ranked[0]
             res = extract_key_info(target_doc["id"], store=store, focus=question, user_id=user_id, llm=llm_client)
+            total_ms = round((time.perf_counter() - t0) * 1000, 1)
+            timings = {"embed_ms": 0.0, "search_ms": 0.0, "llm_calls": [{"stage": "extract", "ms": total_ms}], "llm_total_ms": total_ms, "retries_used": 0, "total_ms": total_ms}
+            logger.info("agent_timing tool=extract_key_info %s", timings)
             summary_lines = [f"- **{it['category']}**: {it['value']} ({it['location']})" for it in res["items"]]
             return {
                 "tool_used": "extract_key_info",
@@ -518,6 +591,7 @@ def run_agent(
                     {"step": "execute", "tool": "extract_key_info", "document": target_doc["file_name"]},
                 ],
                 "retries_used": 0,
+                "timings": timings,
             }
 
     if tool == "compare_documents" and len(available_docs) >= 2:
@@ -533,8 +607,12 @@ def run_agent(
             )
         )
         if len(ranked) >= 2:
+            t0 = time.perf_counter()
             target_ids = [d["id"] for d in ranked]
             res = compare_documents(target_ids, store=store, focus=question, user_id=user_id, llm=llm_client)
+            total_ms = round((time.perf_counter() - t0) * 1000, 1)
+            timings = {"embed_ms": 0.0, "search_ms": 0.0, "llm_calls": [{"stage": "compare", "ms": total_ms}], "llm_total_ms": total_ms, "retries_used": 0, "total_ms": total_ms}
+            logger.info("agent_timing tool=compare_documents %s", timings)
             return {
                 "tool_used": "compare_documents",
                 "content": res["summary"],
@@ -551,9 +629,10 @@ def run_agent(
                     },
                 ],
                 "retries_used": 0,
+                "timings": timings,
             }
 
-    # Default / Q&A: run the bounded Plan -> Search -> Check -> Retry loop
+    # Default / Q&A: fast 1 search + 1 Gemini call (retries only if needed, max_retries=1)
     res = _agentic_search_and_answer(
         question=question,
         initial_query=search_query,
