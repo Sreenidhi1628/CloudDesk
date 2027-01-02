@@ -34,6 +34,7 @@ import {
   deleteDocument,
   deleteFolder,
   extractKeyInfoDoc,
+  forgotPassword,
   getMe,
   getStoredToken,
   googleSignIn,
@@ -42,6 +43,7 @@ import {
   loginUser,
   logoutUser,
   registerUser,
+  resetPassword,
   summarizeDoc,
   uploadDocument,
   wakeServer,
@@ -82,11 +84,15 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [showAuth, setShowAuth] = useState(false); // false = Welcome page, true = Login/Register
-  const [authMode, setAuthMode] = useState("login"); // 'login' | 'register'
+  const [authMode, setAuthMode] = useState("login"); // 'login' | 'register' | 'forgot' | 'reset'
   const [authForm, setAuthForm] = useState({ full_name: "", email: "", password: "" });
   const [authError, setAuthError] = useState("");
+  const [authSuccess, setAuthSuccess] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authSlow, setAuthSlow] = useState(false);
+  const [resetToken, setResetToken] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [pendingGoogleLink, setPendingGoogleLink] = useState(null); // { id_token, email }
   const [linkPassword, setLinkPassword] = useState("");
   const googleBtnRef = useRef(null);
@@ -149,6 +155,15 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tokenFromUrl = params.get("reset_token");
+    if (tokenFromUrl) {
+      setResetToken(tokenFromUrl);
+      setAuthMode("reset");
+      setShowAuth(true);
+      setAuthChecking(false);
+      return;
+    }
     if (!getStoredToken()) {
       wakeServer();
       setAuthChecking(false);
@@ -229,7 +244,15 @@ export default function App() {
 
   // Initialize Google Identity Services button on sign-in and create-account pages
   useEffect(() => {
-    if (user || !showAuth || pendingGoogleLink || !GOOGLE_CONFIGURED) return undefined;
+    if (
+      user ||
+      !showAuth ||
+      pendingGoogleLink ||
+      !GOOGLE_CONFIGURED ||
+      (authMode !== "login" && authMode !== "register")
+    ) {
+      return undefined;
+    }
 
     let cancelled = false;
     let pollTimer = null;
@@ -280,6 +303,48 @@ export default function App() {
       if (!res.needsPasswordLink) {
         completeLoginState(res.user);
       }
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  async function handleForgotSubmit(e) {
+    e.preventDefault();
+    setAuthError("");
+    setAuthSuccess("");
+    setAuthSubmitting(true);
+    try {
+      const res = await forgotPassword(authForm.email);
+      setAuthSuccess(res.message);
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  async function handleResetSubmit(e) {
+    e.preventDefault();
+    setAuthError("");
+    setAuthSuccess("");
+    if (newPassword.length < 6) {
+      setAuthError("Password must be at least 6 characters.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthError("Passwords do not match.");
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      const res = await resetPassword({ token: resetToken, new_password: newPassword });
+      setAuthSuccess(res.message);
+      setResetToken("");
+      setNewPassword("");
+      setConfirmPassword("");
+      window.history.replaceState({}, document.title, window.location.pathname);
     } catch (err) {
       setAuthError(err.message);
     } finally {
@@ -1008,11 +1073,17 @@ export default function App() {
           </button>
 
           <div className="auth-card">
-            <h1>{authMode === "login" ? "Welcome to CloudDesk" : "Create your account"}</h1>
+            <h1>
+              {authMode === "login" && "Welcome to CloudDesk"}
+              {authMode === "register" && "Create your account"}
+              {authMode === "forgot" && "Reset your password"}
+              {authMode === "reset" && "Set new password"}
+            </h1>
             <p className="auth-sub">
-              {authMode === "login"
-                ? "Sign in to access your private folders and document chat."
-                : "Start organising and chatting with your documents privately."}
+              {authMode === "login" && "Sign in to access your private folders and document chat."}
+              {authMode === "register" && "Start organising and chatting with your documents privately."}
+              {authMode === "forgot" && "Enter your account email and we will send a single-use reset link."}
+              {authMode === "reset" && "Choose a new password for your CloudDesk account."}
             </p>
 
             {authError && (
@@ -1021,7 +1092,91 @@ export default function App() {
               </div>
             )}
 
-            {pendingGoogleLink ? (
+            {authSuccess && (
+              <div className="banner-success" role="status">
+                {authSuccess}
+              </div>
+            )}
+
+            {authMode === "forgot" ? (
+              <>
+                <form className="auth-form" onSubmit={handleForgotSubmit}>
+                  <div className="auth-field">
+                    <label htmlFor="forgot-email">Email address</label>
+                    <input
+                      id="forgot-email"
+                      type="email"
+                      required
+                      value={authForm.email}
+                      onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
+                      placeholder="you@example.com"
+                    />
+                  </div>
+                  <button className="btn-primary" type="submit" disabled={authSubmitting}>
+                    {authSubmitting ? "Sending link…" : "Send reset link"}
+                  </button>
+                </form>
+                <div className="auth-switch">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("login");
+                      setAuthError("");
+                      setAuthSuccess("");
+                    }}
+                  >
+                    Back to sign in
+                  </button>
+                </div>
+              </>
+            ) : authMode === "reset" ? (
+              <>
+                {!authSuccess && (
+                  <form className="auth-form" onSubmit={handleResetSubmit}>
+                    <div className="auth-field">
+                      <label htmlFor="new-password">New password</label>
+                      <input
+                        id="new-password"
+                        type="password"
+                        required
+                        minLength={6}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="At least 6 characters"
+                      />
+                    </div>
+                    <div className="auth-field">
+                      <label htmlFor="confirm-password">Confirm password</label>
+                      <input
+                        id="confirm-password"
+                        type="password"
+                        required
+                        minLength={6}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Re-enter your new password"
+                      />
+                    </div>
+                    <button className="btn-primary" type="submit" disabled={authSubmitting}>
+                      {authSubmitting ? "Updating password…" : "Update password"}
+                    </button>
+                  </form>
+                )}
+                <div className="auth-switch">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("login");
+                      setAuthError("");
+                      setAuthSuccess("");
+                      window.history.replaceState({}, document.title, window.location.pathname);
+                    }}
+                  >
+                    Back to sign in
+                  </button>
+                </div>
+              </>
+            ) : pendingGoogleLink ? (
               <form className="google-link-box" onSubmit={handleLinkGoogleSubmit}>
                 <p>
                   An account already exists for <strong>{pendingGoogleLink.email}</strong>.
@@ -1083,7 +1238,22 @@ export default function App() {
                     />
                   </div>
                   <div className="auth-field">
-                    <label htmlFor="password">Password</label>
+                    <div className="auth-label-row">
+                      <label htmlFor="password">Password</label>
+                      {authMode === "login" && (
+                        <button
+                          type="button"
+                          className="auth-inline-link"
+                          onClick={() => {
+                            setAuthMode("forgot");
+                            setAuthError("");
+                            setAuthSuccess("");
+                          }}
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
                     <input
                       id="password"
                       type="password"
@@ -1119,35 +1289,39 @@ export default function App() {
               </>
             )}
 
-            <div className="auth-switch">
-              {authMode === "login" ? (
-                <>
-                  New to CloudDesk?{" "}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthMode("register");
-                      setAuthError("");
-                    }}
-                  >
-                    Create an account
-                  </button>
-                </>
-              ) : (
-                <>
-                  Already have an account?{" "}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthMode("login");
-                      setAuthError("");
-                    }}
-                  >
-                    Sign in
-                  </button>
-                </>
-              )}
-            </div>
+            {(authMode === "login" || authMode === "register") && (
+              <div className="auth-switch">
+                {authMode === "login" ? (
+                  <>
+                    New to CloudDesk?{" "}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode("register");
+                        setAuthError("");
+                        setAuthSuccess("");
+                      }}
+                    >
+                      Create an account
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    Already have an account?{" "}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode("login");
+                        setAuthError("");
+                        setAuthSuccess("");
+                      }}
+                    >
+                      Sign in
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </section>
       </div>

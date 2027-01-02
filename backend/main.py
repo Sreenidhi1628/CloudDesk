@@ -7,14 +7,18 @@ every user sees only their own documents and answers.
 """
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
 from pathlib import Path
+import secrets
+import time
 from typing import Optional
 from uuid import uuid4
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -44,11 +48,13 @@ from services.db import (
     DocumentChunk,
     DocumentInsight,
     Folder,
+    PasswordResetToken,
     User,
     check_db_connection,
     get_db,
     init_db,
 )
+from services.email_service import get_frontend_url, send_password_reset_email
 from services.llm_service import (
     FRIENDLY_BUSY_MESSAGE,
     LLMServiceUnavailableError,
@@ -221,6 +227,26 @@ class GoogleAuthRequest(BaseModel):
     )
     id_token: str = Field(..., min_length=10)
     password: Optional[str] = None
+
+
+class ForgotPasswordRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"email": "aarav@example.com"}}
+    )
+    email: str = Field(..., min_length=3, max_length=255)
+
+
+class ResetPasswordRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "token": "random_reset_token_from_email",
+                "new_password": "NewStrongPassword123!",
+            }
+        }
+    )
+    token: str = Field(..., min_length=10, max_length=256)
+    new_password: str = Field(..., min_length=6, max_length=128)
 
 
 class FolderCreate(BaseModel):
@@ -609,6 +635,116 @@ def google_auth(payload: GoogleAuthRequest, db: Session = Depends(get_db)) -> di
         "token_type": "bearer",
         "user": _user_dict(user),
     }
+
+
+RESET_TOKEN_EXPIRE_MINUTES = 30
+RESET_RATE_LIMIT_MAX = 3
+RESET_RATE_LIMIT_WINDOW_SECONDS = 900  # 15 minutes
+FORGOT_PASSWORD_GENERIC_MESSAGE = (
+    "If an account exists for that email, we sent a password reset link. "
+    "Check your inbox and spam folder."
+)
+_reset_rate_buckets: dict[str, list[float]] = {}
+
+
+def _hash_reset_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _check_reset_rate_limit(key: str) -> None:
+    now = time.monotonic()
+    cutoff = now - RESET_RATE_LIMIT_WINDOW_SECONDS
+    recent = [ts for ts in _reset_rate_buckets.get(key, []) if ts >= cutoff]
+    if len(recent) >= RESET_RATE_LIMIT_MAX:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many reset requests. Please wait a few minutes and try again.",
+        )
+    recent.append(now)
+    _reset_rate_buckets[key] = recent
+
+
+@app.post("/api/v1/auth/forgot-password", tags=["Auth"], summary="Request a password reset email link")
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict:
+    email = payload.email.strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
+    _check_reset_rate_limit(f"ip:{client_ip}")
+    _check_reset_rate_limit(f"email:{email}")
+
+    user = db.query(User).filter(User.email == email).first()
+    if user is not None:
+        now = datetime.now(timezone.utc)
+        # Invalidate any earlier unused reset tokens for this user
+        db.query(PasswordResetToken).filter(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.used_at.is_(None),
+        ).update({"used_at": now}, synchronize_session=False)
+
+        raw_token = secrets.token_urlsafe(32)
+        db.add(
+            PasswordResetToken(
+                user_id=user.id,
+                token_hash=_hash_reset_token(raw_token),
+                expires_at=now + timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES),
+            )
+        )
+        db.commit()
+
+        reset_link = f"{get_frontend_url()}/?reset_token={raw_token}"
+        try:
+            send_password_reset_email(
+                to_email=user.email,
+                full_name=user.full_name,
+                reset_link=reset_link,
+            )
+        except RuntimeError:
+            # Never reveal email existence or Brevo failure details to caller
+            pass
+
+    return {"message": FORGOT_PASSWORD_GENERIC_MESSAGE}
+
+
+@app.post("/api/v1/auth/reset-password", tags=["Auth"], summary="Set a new password using a single-use reset token")
+def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db)) -> dict:
+    token_hash = _hash_reset_token(payload.token.strip())
+    record = (
+        db.query(PasswordResetToken)
+        .filter(PasswordResetToken.token_hash == token_hash)
+        .first()
+    )
+    if record is None or record.used_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This reset link is invalid or has already been used.",
+        )
+
+    now = datetime.now(timezone.utc)
+    expires_at = record.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if now > expires_at:
+        record.used_at = now
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This reset link has expired. Please request a new one.",
+        )
+
+    user = db.get(User, record.user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This reset link is invalid.",
+        )
+
+    user.password_hash = hash_password(payload.new_password)
+    record.used_at = now
+    db.commit()
+    return {"message": "Your password has been updated. You can now sign in."}
 
 
 @app.get("/api/v1/auth/me", tags=["Auth"], summary="Get the current logged-in user profile")
