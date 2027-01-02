@@ -16,7 +16,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -33,6 +33,7 @@ from services.auth_service import (
     create_access_token,
     decode_access_token,
     hash_password,
+    verify_google_id_token,
     verify_password,
 )
 from services.chunker_service import chunk_units
@@ -207,6 +208,19 @@ class LoginRequest(BaseModel):
     )
     email: str
     password: str
+
+
+class GoogleAuthRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "id_token": "eyJhbGciOiJSUzI1NiIs...",
+                "password": None,
+            }
+        }
+    )
+    id_token: str = Field(..., min_length=10)
+    password: Optional[str] = None
 
 
 class FolderCreate(BaseModel):
@@ -503,11 +517,91 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> dict:
 def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict:
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
         )
+    if not user.password_hash:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="This account uses Google sign-in. Select Continue with Google.",
+        )
+    if not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+
+    token = create_access_token(user.id, user.email, user.role)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": _user_dict(user),
+    }
+
+
+@app.post("/api/v1/auth/google", tags=["Auth"], summary="Sign in or register with a verified Google ID token")
+def google_auth(payload: GoogleAuthRequest, db: Session = Depends(get_db)) -> dict:
+    try:
+        info = verify_google_id_token(payload.id_token)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not verify Google sign-in token. Please try again.",
+        ) from exc
+
+    sub = info["sub"]
+    email = info["email"]
+    full_name = info["full_name"]
+
+    # 1. Returning Google user (already linked by Google sub)
+    user = db.query(User).filter(User.google_sub == sub).first()
+    if user is None:
+        # 2. Check if an account with the same email already exists
+        existing_by_email = db.query(User).filter(User.email == email).first()
+        if existing_by_email is not None:
+            if existing_by_email.google_sub and existing_by_email.google_sub != sub:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This email is already linked to a different Google account.",
+                )
+            # Ask for existing password once before linking Google to a password account
+            if existing_by_email.password_hash:
+                if not payload.password:
+                    return JSONResponse(
+                        status_code=status.HTTP_409_CONFLICT,
+                        content={
+                            "detail": "An account with this email already exists. Enter your password once to link Google.",
+                            "needs_password_link": True,
+                            "email": email,
+                        },
+                    )
+                if not verify_password(payload.password, existing_by_email.password_hash):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Incorrect password. Please try again to link Google.",
+                    )
+            existing_by_email.google_sub = sub
+            db.commit()
+            db.refresh(existing_by_email)
+            user = existing_by_email
+        else:
+            # 3. New Google user — create account without a password
+            user = User(
+                full_name=full_name,
+                email=email,
+                password_hash=None,
+                google_sub=sub,
+                role="user",
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
 
     token = create_access_token(user.id, user.email, user.role)
     return {

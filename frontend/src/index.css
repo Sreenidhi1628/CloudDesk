@@ -408,6 +408,54 @@ button {
   text-underline-offset: 3px;
 }
 
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.google-btn-wrap {
+  display: flex;
+  justify-content: center;
+  min-height: 44px;
+}
+
+.google-link-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-alt);
+}
+
+.google-link-box p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.google-link-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.google-link-actions .btn-primary {
+  flex: 1;
+}
+
 /* =========================================================================
    MAIN 3-PANE WORKSPACE
    ========================================================================= */

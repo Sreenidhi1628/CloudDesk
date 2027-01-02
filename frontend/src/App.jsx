@@ -36,6 +36,7 @@ import {
   extractKeyInfoDoc,
   getMe,
   getStoredToken,
+  googleSignIn,
   listDocuments,
   listFolders,
   loginUser,
@@ -47,6 +48,9 @@ import {
 } from "./api";
 
 const THEME_KEY = "clouddesk_theme";
+const GOOGLE_CLIENT_ID = (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim();
+const GOOGLE_CONFIGURED =
+  Boolean(GOOGLE_CLIENT_ID) && GOOGLE_CLIENT_ID !== "PASTE_CLIENT_ID";
 
 const SAMPLE_QUESTIONS = [
   "Define the key terms in Unit 1.",
@@ -83,6 +87,9 @@ export default function App() {
   const [authError, setAuthError] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authSlow, setAuthSlow] = useState(false);
+  const [pendingGoogleLink, setPendingGoogleLink] = useState(null); // { id_token, email }
+  const [linkPassword, setLinkPassword] = useState("");
+  const googleBtnRef = useRef(null);
 
   const [folders, setFolders] = useState([]);
   const [activeFolder, setActiveFolder] = useState("all"); // 'all' | 'root' | folderId
@@ -182,6 +189,104 @@ export default function App() {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   }
 
+  const completeLoginState = useCallback((loggedInUser) => {
+    setUser(loggedInUser);
+    setPendingGoogleLink(null);
+    setLinkPassword("");
+    setMessages([]);
+    setSelectedIds([]);
+    setActiveFolder("all");
+    setAuthForm({ full_name: "", email: "", password: "" });
+  }, []);
+
+  const handleGoogleCredential = useCallback(
+    async (response) => {
+      const idToken = response?.credential;
+      if (!idToken) return;
+      setAuthError("");
+      setAuthSubmitting(true);
+      setAuthSlow(false);
+      const slowTimer = setTimeout(() => setAuthSlow(true), 3000);
+      try {
+        const res = await googleSignIn({ id_token: idToken });
+        if (res.needsPasswordLink) {
+          setPendingGoogleLink({ id_token: idToken, email: res.email });
+          setLinkPassword("");
+          setAuthError("");
+        } else {
+          completeLoginState(res.user);
+        }
+      } catch (err) {
+        setAuthError(err.message);
+      } finally {
+        clearTimeout(slowTimer);
+        setAuthSubmitting(false);
+        setAuthSlow(false);
+      }
+    },
+    [completeLoginState]
+  );
+
+  // Initialize Google Identity Services button on sign-in and create-account pages
+  useEffect(() => {
+    if (user || !showAuth || pendingGoogleLink || !GOOGLE_CONFIGURED) return undefined;
+
+    let cancelled = false;
+    let pollTimer = null;
+
+    const renderGoogleButton = () => {
+      if (cancelled || !googleBtnRef.current) return false;
+      const gsi = window.google?.accounts?.id;
+      if (!gsi) return false;
+
+      gsi.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        callback: handleGoogleCredential,
+        context: authMode === "login" ? "signin" : "signup",
+      });
+      googleBtnRef.current.innerHTML = "";
+      gsi.renderButton(googleBtnRef.current, {
+        theme: theme === "dark" ? "filled_black" : "outline",
+        size: "large",
+        text: "continue_with",
+        shape: "rectangular",
+        width: 334,
+      });
+      return true;
+    };
+
+    if (!renderGoogleButton()) {
+      pollTimer = setInterval(() => {
+        if (renderGoogleButton()) clearInterval(pollTimer);
+      }, 250);
+    }
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [user, showAuth, pendingGoogleLink, authMode, theme, handleGoogleCredential]);
+
+  async function handleLinkGoogleSubmit(e) {
+    e.preventDefault();
+    if (!pendingGoogleLink || !linkPassword) return;
+    setAuthError("");
+    setAuthSubmitting(true);
+    try {
+      const res = await googleSignIn({
+        id_token: pendingGoogleLink.id_token,
+        password: linkPassword,
+      });
+      if (!res.needsPasswordLink) {
+        completeLoginState(res.user);
+      }
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
   async function handleAuthSubmit(e) {
     e.preventDefault();
     setAuthError("");
@@ -193,11 +298,7 @@ export default function App() {
         await registerUser(authForm);
       }
       const res = await loginUser({ email: authForm.email, password: authForm.password });
-      setUser(res.user);
-      setMessages([]);
-      setSelectedIds([]);
-      setActiveFolder("all");
-      setAuthForm({ full_name: "", email: "", password: "" });
+      completeLoginState(res.user);
     } catch (err) {
       setAuthError(err.message);
     } finally {
@@ -920,58 +1021,103 @@ export default function App() {
               </div>
             )}
 
-            <form className="auth-form" onSubmit={handleAuthSubmit}>
-              {authMode === "register" && (
+            {pendingGoogleLink ? (
+              <form className="google-link-box" onSubmit={handleLinkGoogleSubmit}>
+                <p>
+                  An account already exists for <strong>{pendingGoogleLink.email}</strong>.
+                  Enter your CloudDesk password once to link Google sign-in.
+                </p>
                 <div className="auth-field">
-                  <label htmlFor="full-name">Full name</label>
+                  <label htmlFor="link-password">Existing password</label>
                   <input
-                    id="full-name"
-                    type="text"
+                    id="link-password"
+                    type="password"
                     required
-                    value={authForm.full_name}
-                    onChange={(e) => setAuthForm((f) => ({ ...f, full_name: e.target.value }))}
-                    placeholder="Aarav Sharma"
+                    value={linkPassword}
+                    onChange={(e) => setLinkPassword(e.target.value)}
+                    placeholder="Enter your password"
                   />
                 </div>
-              )}
-              <div className="auth-field">
-                <label htmlFor="email">Email address</label>
-                <input
-                  id="email"
-                  type="email"
-                  required
-                  value={authForm.email}
-                  onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
-                  placeholder="you@example.com"
-                />
-              </div>
-              <div className="auth-field">
-                <label htmlFor="password">Password</label>
-                <input
-                  id="password"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={authForm.password}
-                  onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
-                  placeholder="At least 6 characters"
-                />
-              </div>
-              <button className="btn-primary" type="submit" disabled={authSubmitting}>
-                {authSubmitting
-                  ? authMode === "login"
-                    ? "Signing in…"
-                    : "Creating account…"
-                  : authMode === "login"
-                  ? "Sign in"
-                  : "Create account"}
-              </button>
-              {authSlow && (
-                <p className="auth-sub" style={{ margin: 0, textAlign: "center", fontSize: 12.5 }}>
-                  Server is waking up — this can take up to 50 seconds on the free plan.
-                </p>
-              )}
-            </form>
+                <div className="google-link-actions">
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => {
+                      setPendingGoogleLink(null);
+                      setLinkPassword("");
+                      setAuthError("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button className="btn-primary" type="submit" disabled={authSubmitting}>
+                    {authSubmitting ? "Linking…" : "Link Google account"}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                <form className="auth-form" onSubmit={handleAuthSubmit}>
+                  {authMode === "register" && (
+                    <div className="auth-field">
+                      <label htmlFor="full-name">Full name</label>
+                      <input
+                        id="full-name"
+                        type="text"
+                        required
+                        value={authForm.full_name}
+                        onChange={(e) => setAuthForm((f) => ({ ...f, full_name: e.target.value }))}
+                        placeholder="Aarav Sharma"
+                      />
+                    </div>
+                  )}
+                  <div className="auth-field">
+                    <label htmlFor="email">Email address</label>
+                    <input
+                      id="email"
+                      type="email"
+                      required
+                      value={authForm.email}
+                      onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
+                      placeholder="you@example.com"
+                    />
+                  </div>
+                  <div className="auth-field">
+                    <label htmlFor="password">Password</label>
+                    <input
+                      id="password"
+                      type="password"
+                      required
+                      minLength={6}
+                      value={authForm.password}
+                      onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
+                      placeholder="At least 6 characters"
+                    />
+                  </div>
+                  <button className="btn-primary" type="submit" disabled={authSubmitting}>
+                    {authSubmitting
+                      ? authMode === "login"
+                        ? "Signing in…"
+                        : "Creating account…"
+                      : authMode === "login"
+                      ? "Sign in"
+                      : "Create account"}
+                  </button>
+                  {authSlow && (
+                    <p className="auth-sub" style={{ margin: 0, textAlign: "center", fontSize: 12.5 }}>
+                      Server is waking up, this can take up to 50 seconds on the free plan.
+                    </p>
+                  )}
+                </form>
+
+                {GOOGLE_CONFIGURED && (
+                  <>
+                    <div className="auth-divider">or</div>
+                    <div className="google-btn-wrap" ref={googleBtnRef} />
+                  </>
+                )}
+              </>
+            )}
 
             <div className="auth-switch">
               {authMode === "login" ? (

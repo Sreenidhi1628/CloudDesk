@@ -51,6 +51,23 @@ export async function loginUser({ email, password }) {
   return data;
 }
 
+export async function googleSignIn({ id_token, password = null }) {
+  const res = await fetch(`${API_BASE}/auth/google`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id_token, password: password || null }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 409 && data.needs_password_link) {
+    return { needsPasswordLink: true, email: data.email, detail: data.detail };
+  }
+  if (!res.ok) {
+    throw new Error(data.detail || `Google sign-in failed (${res.status})`);
+  }
+  setStoredToken(data.access_token);
+  return { needsPasswordLink: false, ...data };
+}
+
 export async function getMe() {
   const res = await fetch(`${API_BASE}/auth/me`, { headers: authHeaders() });
   if (!res.ok) throw new Error(await parseError(res));
